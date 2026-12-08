@@ -2,6 +2,7 @@
 //! checkpoints started beside the writer.
 
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use deltalake::arrow::array::RecordBatch;
@@ -26,9 +27,8 @@ use crate::sink::table::{LEDGER_COLUMNS, Row, TableDef};
 use crate::window::UndoWindow;
 use crate::wire::envelope::BlockMeta;
 
-/// How many versions of a table pass between the checkpoints the store starts: delta-rs's
-/// own default interval.
-pub(super) const CHECKPOINT_EVERY: u64 = 100;
+/// How many versions of a table pass between the checkpoints the store starts.
+pub(super) const CHECKPOINT_EVERY: u64 = 250;
 
 /// How many checkpoints run at once. Each replays its table's whole log and holds its
 /// state while writing it out, and the first open of a lake whose tables were never
@@ -91,6 +91,9 @@ pub(super) struct Lake {
     /// The table read afresh from its newest checkpoint, for the next write to carry on
     /// from in place of `table` (see [`checkpoint_if_due`](Self::checkpoint_if_due)).
     pub(super) reopened: Arc<Mutex<Option<DeltaTable>>>,
+    /// Monotonic counter incremented on every commit to this table so maintenance can
+    /// skip loading tables that have not been written to.
+    pub(super) commits: Arc<AtomicU64>,
 }
 
 impl Lake {
@@ -108,6 +111,7 @@ impl Lake {
     /// logged and left to the next.
     pub(super) fn committed(&mut self, table: DeltaTable) {
         self.table = table;
+        self.commits.fetch_add(1, Ordering::Release);
         self.checkpoint_if_due();
     }
 

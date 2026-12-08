@@ -82,7 +82,7 @@ max_buffer_bytes = 268435456
 # fewer requests and larger files, at the cost of the lake trailing the chain by up to
 # this much (PostgreSQL commits every block regardless), and of a restart refetching
 # up to this much of the chain into every store.
-commit_interval_secs = 150
+commit_interval_secs = 600
 # How many heights one partition covers: about a day of Ethereum. A restart reads the
 # newest one or two partitions, and the tip's small files pile up in the newest until
 # compaction closes it, so the default 100,000 (two weeks) made opening take most of an
@@ -97,7 +97,7 @@ access_key_id = { env = "S3_ACCESS_KEY_ID" }
 secret_access_key = { env = "S3_SECRET_ACCESS_KEY" }
 # How long an idle connection to R2 is kept for reuse. The client's default, 90 s, is
 # shorter than a commit interval, so every commit at the tip opened new connections.
-pool_idle_timeout = "5m"
+pool_idle_timeout = "15m"
 
 # Every protocol manifest under `protocols/`; each lists its addresses per chain.
 [decode]

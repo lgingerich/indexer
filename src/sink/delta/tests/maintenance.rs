@@ -327,21 +327,24 @@ async fn wait_for_checkpoint(log: &std::path::Path) -> u64 {
     }
 }
 
-/// A vacuum is due a table that never recorded one, or recorded one a day ago or more;
-/// not one recorded since, nor one a store clock ahead of this one recorded.
+/// A vacuum is due a table that never recorded one, or recorded one [`maintenance::VACUUM_EVERY`]
+/// ago or more; not one recorded since, nor one a store clock ahead of this one recorded.
 #[test]
 fn a_vacuum_is_due_a_day_after_the_last_that_succeeded() {
     let now = SystemTime::now();
     assert!(maintenance::due(None, now));
-    assert!(!maintenance::due(Some(now - Duration::from_hours(23)), now));
-    assert!(maintenance::due(Some(now - Duration::from_hours(24)), now));
+    assert!(!maintenance::due(
+        Some(now - maintenance::VACUUM_EVERY.saturating_sub(Duration::from_hours(1))),
+        now
+    ));
+    assert!(maintenance::due(Some(now - maintenance::VACUUM_EVERY), now));
     assert!(!maintenance::due(Some(now + Duration::from_hours(1)), now));
 }
 
 /// A pass records a table's vacuum on the table itself, and only once the vacuum and
 /// the log cleanup succeed: one that failed is due again on the next pass, and one that
-/// succeeded is not due again until a day later by the record, however often the
-/// process restarts in between.
+/// succeeded is not due again until [`maintenance::VACUUM_EVERY`] later by the record,
+/// however often the process restarts in between.
 #[tokio::test]
 async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
     let dir = Dir::new();
@@ -352,6 +355,7 @@ async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
     let position = sink.positions[&TableId::Dataset(Table::Block)];
     let width = sink.lakes[position].width;
     let log_store = sink.lakes[position].table.log_store();
+    let commits = Arc::clone(&sink.lakes[position].commits);
     let writer = sink.writer.clone();
     // Partition 0 is finished, so compaction replaces its files, and a vacuum with no
     // retention deletes the files it replaced.
@@ -363,11 +367,14 @@ async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
             .expect("the record reads")
     };
 
-    let undeletable = undeletable(&dir, "blocks").await;
-    maintenance::maintain(
-        "blocks",
-        &undeletable,
+    let mut undeletable_target = maintenance::Target::new(
+        "blocks".to_owned(),
+        undeletable(&dir, "blocks").await,
         width,
+        Arc::clone(&commits),
+    );
+    maintenance::maintain(
+        &mut undeletable_target,
         tip,
         crate::window::UndoWindow::DEFAULT,
         Duration::ZERO,
@@ -377,10 +384,14 @@ async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
     assert!(!record.exists(), "a failed vacuum is not recorded");
     assert!(due(&log_store).await, "and is due again");
 
-    maintenance::maintain(
-        "blocks",
-        &log_store,
+    let mut target = maintenance::Target::new(
+        "blocks".to_owned(),
+        Arc::clone(&log_store),
         width,
+        Arc::clone(&commits),
+    );
+    maintenance::maintain(
+        &mut target,
         tip,
         crate::window::UndoWindow::DEFAULT,
         Duration::ZERO,
@@ -388,7 +399,10 @@ async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
     )
     .await;
     assert!(record.exists(), "a vacuum that succeeded is recorded");
-    assert!(!due(&log_store).await, "and not due again the same day");
+    assert!(
+        !due(&log_store).await,
+        "and not due again until the interval passes"
+    );
     drop(sink);
 
     let reopened = open(&dir).await;
@@ -398,12 +412,175 @@ async fn a_vacuum_is_recorded_on_its_table_only_once_it_succeeds() {
         .write(true)
         .open(&record)
         .expect("the record")
-        .set_modified(SystemTime::now() - Duration::from_hours(25))
+        .set_modified(SystemTime::now() - (maintenance::VACUUM_EVERY + Duration::from_hours(1)))
         .expect("backdated");
     assert!(
         due(&reopened_log).await,
-        "a day after the record, it is due"
+        "after the vacuum interval, it is due"
     );
+}
+
+/// A second maintenance pass with no new finished partition and vacuum not yet due
+/// skips loading the table from object storage altogether.
+#[tokio::test]
+async fn idle_maintenance_pass_skips_loading_the_table() {
+    let dir = Dir::new();
+    let mut sink = open(&dir).await;
+    for height in [1, 2, 100_001] {
+        publish(&mut sink, block(height, 0)).await;
+    }
+    let position = sink.positions[&TableId::Dataset(Table::Block)];
+    let width = sink.lakes[position].width;
+    let commits = Arc::clone(&sink.lakes[position].commits);
+    let writer = sink.writer.clone();
+    let tip = 100_000 + crate::window::MAX_UNFINALIZED_BLOCKS as u64;
+
+    let (counting_store, calls) = counting(&dir, "blocks").await;
+    let mut target = maintenance::Target::new("blocks".to_owned(), counting_store, width, commits);
+    maintenance::maintain(
+        &mut target,
+        tip,
+        crate::window::UndoWindow::DEFAULT,
+        Duration::ZERO,
+        &writer,
+    )
+    .await;
+    assert!(
+        calls.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "first pass loads, compacts, and vacuums"
+    );
+
+    calls.store(0, std::sync::atomic::Ordering::Release);
+    maintenance::maintain(
+        &mut target,
+        tip + 10,
+        crate::window::UndoWindow::DEFAULT,
+        Duration::ZERO,
+        &writer,
+    )
+    .await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "second pass with no new finished partition or due vacuum makes zero object-store requests"
+    );
+}
+
+/// The log store of `table` in the lake at `dir`, wrapped to count every object-store call.
+async fn counting(dir: &Dir, table: &str) -> (LogStoreRef, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = Arc::new(Counting {
+        inner: LocalFileSystem::new(),
+        calls: Arc::clone(&calls),
+    });
+    let url = ensure_table_uri(dir.table(table)).expect("a table url");
+    let mut wrapped = DeltaTableBuilder::from_url(url.clone())
+        .expect("a table builder")
+        .with_storage_backend(store, url)
+        .build()
+        .expect("the table builds");
+    wrapped.load().await.expect("the table loads");
+    calls.store(0, std::sync::atomic::Ordering::Release);
+    (wrapped.log_store(), calls)
+}
+
+#[derive(Debug)]
+struct Counting {
+    inner: LocalFileSystem,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Display for Counting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Counting({})", self.inner)
+    }
+}
+
+impl ObjectStore for Counting {
+    fn put_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<PutResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.put_opts(location, payload, opts)
+    }
+
+    fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<Box<dyn MultipartUpload>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.put_multipart_opts(location, opts)
+    }
+
+    fn get_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        options: GetOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<GetResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.get_opts(location, options)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectResult<ObjectPath>>,
+    ) -> BoxStream<'static, ObjectResult<ObjectPath>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.list(prefix)
+    }
+
+    fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        prefix: Option<&'life1 ObjectPath>,
+    ) -> BoxFuture<'async_trait, ObjectResult<ListResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 ObjectPath,
+        to: &'life2 ObjectPath,
+        options: CopyOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.copy_opts(from, to, options)
+    }
 }
 
 /// The log store of `table` in the lake at `dir`, through [`Undeletable`].

@@ -49,7 +49,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
 use super::arrow::PARTITION;
-use super::lake::commit_properties;
+use super::lake::{Lake, commit_properties};
 use crate::metrics;
 use crate::window::UndoWindow;
 
@@ -58,7 +58,7 @@ const COMPACT_EVERY: Duration = Duration::from_hours(1);
 
 /// How often each table is vacuumed and its log cleaned, counted from the last time both
 /// succeeded on it.
-const VACUUM_EVERY: Duration = Duration::from_hours(24);
+pub(super) const VACUUM_EVERY: Duration = Duration::from_hours(72);
 
 /// The file size compaction writes towards.
 const TARGET_FILE_BYTES: NonZeroU64 = match NonZeroU64::new(128 * 1024 * 1024) {
@@ -86,12 +86,66 @@ impl Drop for Maintenance {
     }
 }
 
-/// Starts maintaining `tables`, each by name, the log store it is read through, and the
-/// partition width it was opened with, against the committed tip the writer publishes in
-/// `tip`, compacting what the deepest reorg of `window` cannot reach. Files go after
-/// `retention`.
+/// Cached result of reading a table's `_vacuumed` marker from object storage.
+enum VacuumRecord {
+    Unchecked,
+    Recorded(Option<SystemTime>),
+}
+
+/// One table maintained by the background task, with the state needed to skip loading
+/// the table from object storage when neither compaction nor vacuum is due.
+pub(super) struct Target {
+    name: String,
+    log_store: LogStoreRef,
+    width: u64,
+    commits: Arc<AtomicU64>,
+    /// The newest finished partition the last successful compaction check saw.
+    /// `None` before the first check in this process.
+    compacted_through: Option<i64>,
+    /// `commits` as of the last successful compaction check.
+    compacted_at: u64,
+    /// When vacuum and log cleanup last succeeded, cached from `_vacuumed` once so
+    /// hourly passes do not `HEAD` object storage.
+    last_vacuumed: VacuumRecord,
+    /// `commits` as of the last successful vacuum and log cleanup in this process.
+    vacuumed_at: u64,
+}
+
+impl Target {
+    /// Creates a maintenance target for a partitioned [`Lake`] table.
+    pub(super) fn for_lake(lake: &Lake) -> Self {
+        Self::new(
+            lake.def.name.clone(),
+            lake.table.log_store(),
+            lake.width,
+            Arc::clone(&lake.commits),
+        )
+    }
+
+    /// Creates a maintenance target for a partitioned table.
+    pub(super) const fn new(
+        name: String,
+        log_store: LogStoreRef,
+        width: u64,
+        commits: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            name,
+            log_store,
+            width,
+            commits,
+            compacted_through: None,
+            compacted_at: 0,
+            last_vacuumed: VacuumRecord::Unchecked,
+            vacuumed_at: 0,
+        }
+    }
+}
+
+/// Starts maintaining `tables` against the committed tip the writer publishes in `tip`,
+/// compacting what the deepest reorg of `window` cannot reach. Files go after `retention`.
 pub(super) fn spawn(
-    tables: Vec<(String, LogStoreRef, u64)>,
+    tables: Vec<Target>,
     tip: Arc<AtomicU64>,
     window: UndoWindow,
     retention: Duration,
@@ -105,7 +159,7 @@ pub(super) fn spawn(
     reason = "the task runs until its handle aborts it, and an async fn cannot return `!`"
 )]
 async fn run(
-    tables: Vec<(String, LogStoreRef, u64)>,
+    mut tables: Vec<Target>,
     tip: Arc<AtomicU64>,
     window: UndoWindow,
     retention: Duration,
@@ -115,52 +169,81 @@ async fn run(
     passes.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         passes.tick().await;
-        for (name, log_store, width) in &tables {
+        for target in &mut tables {
             let tip = tip.load(Ordering::Acquire);
-            maintain(name, log_store, *width, tip, window, retention, &writer).await;
+            maintain(target, tip, window, retention, &writer).await;
         }
     }
 }
 
-/// One pass over the table `name`, read through `log_store` and `width` heights a
-/// partition: compacts what the committed `tip` has finished, and vacuums and cleans
-/// its log when they are [due](vacuum_due), recording when both succeed. A failure is
-/// logged and counted, and the step tried again on the next pass.
+/// One pass over `target`: compacts what the committed `tip` has finished, and vacuums
+/// and cleans its log when they are [due](vacuum_due), recording when both succeed.
+///
+/// Skips loading the table from object storage when no new partition has finished since
+/// the last compaction check (or the table had no commits since) and vacuum is not due.
+/// A failure is logged and counted, and the step tried again on the next pass.
 #[expect(
     clippy::cognitive_complexity,
     reason = "one pass of steps, each with its own logged failure branch"
 )]
 pub(super) async fn maintain(
-    name: &str,
-    log_store: &LogStoreRef,
-    width: u64,
+    target: &mut Target,
     tip: u64,
     window: UndoWindow,
     retention: Duration,
     writer: &WriterProperties,
 ) {
-    let mut table = DeltaTable::new(Arc::clone(log_store));
+    let name = target.name.as_str();
+    let commits = target.commits.load(Ordering::Acquire);
+    let newest_finished = newest_finished_partition(tip, target.width, window);
+    let need_compact = newest_finished.is_some_and(|newest| match target.compacted_through {
+        None => true,
+        Some(prev) => newest > prev && commits != target.compacted_at,
+    });
+    let last_vacuumed = match target.last_vacuumed {
+        VacuumRecord::Recorded(recorded) => recorded,
+        VacuumRecord::Unchecked => match read_vacuumed(&target.log_store).await {
+            Ok(recorded) => {
+                target.last_vacuumed = VacuumRecord::Recorded(recorded);
+                recorded
+            }
+            Err(error) => {
+                metrics::lake_maintenance_failed("vacuum");
+                warn!(table = %name, %error, "lake vacuum record unreadable; retrying next pass");
+                return;
+            }
+        },
+    };
+    let need_vacuum = due(last_vacuumed, SystemTime::now())
+        && !(target.vacuumed_at > 0 && target.vacuumed_at == commits);
+    if !need_compact && !need_vacuum {
+        return;
+    }
+
+    let mut table = DeltaTable::new(Arc::clone(&target.log_store));
     if let Err(error) = table.load().await {
         metrics::lake_maintenance_failed("load");
         warn!(table = %name, %error, "lake table unreadable for maintenance; retrying next pass");
         return;
     }
-    let compacted = match compact(name, &mut table, width, tip, window, writer).await {
-        Ok(count) => Some(count),
-        Err(error) => {
-            metrics::lake_maintenance_failed("compact");
-            warn!(table = %name, %error, "lake compaction failed; retrying next pass");
-            None
+    let compacted = if need_compact {
+        match compact(name, &mut table, target.width, tip, window, writer).await {
+            Ok(count) => {
+                target.compacted_through = newest_finished;
+                target.compacted_at = commits;
+                Some(count)
+            }
+            Err(error) => {
+                metrics::lake_maintenance_failed("compact");
+                warn!(table = %name, %error, "lake compaction failed; retrying next pass");
+                None
+            }
         }
+    } else {
+        Some(0)
     };
-    match vacuum_due(log_store).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            metrics::lake_maintenance_failed("vacuum");
-            warn!(table = %name, %error, "lake vacuum record unreadable; retrying next pass");
-            return;
-        }
+    if !need_vacuum {
+        return;
     }
     if compacted.is_none()
         && let Err(error) = table.update_state().await
@@ -186,12 +269,19 @@ pub(super) async fn maintain(
         metrics::lake_maintenance_failed("log_cleanup");
         warn!(table = %name, %error, "lake log cleanup failed; retrying next pass");
     }
-    if vacuumed.is_ok()
-        && cleaned.is_ok()
-        && let Err(error) = record_vacuumed(log_store).await
-    {
-        metrics::lake_maintenance_failed("vacuum");
-        warn!(table = %name, %error, "lake vacuum not recorded; repeating it next pass");
+    if vacuumed.is_ok() && cleaned.is_ok() {
+        match record_vacuumed(&target.log_store).await {
+            Ok(()) => {
+                target.last_vacuumed = VacuumRecord::Recorded(Some(SystemTime::now()));
+                if table.version() == Some(0) {
+                    target.vacuumed_at = commits;
+                }
+            }
+            Err(error) => {
+                metrics::lake_maintenance_failed("vacuum");
+                warn!(table = %name, %error, "lake vacuum not recorded; repeating it next pass");
+            }
+        }
     }
 }
 
@@ -204,19 +294,25 @@ pub(super) async fn maintain(
 /// readers skip and vacuum leaves alone.
 pub(super) const VACUUMED: &str = "_vacuumed";
 
-/// Whether the table read through `log_store` is due a vacuum and log cleanup: it has
-/// never recorded one (see [`VACUUMED`]), or recorded one [`VACUUM_EVERY`] ago or more.
-pub(super) async fn vacuum_due(log_store: &LogStoreRef) -> Result<bool, DeltaTableError> {
-    let recorded = match log_store
+/// Reads when vacuum and log cleanup last succeeded on `log_store`, or `None` when
+/// never recorded.
+async fn read_vacuumed(log_store: &LogStoreRef) -> Result<Option<SystemTime>, DeltaTableError> {
+    match log_store
         .object_store(None)
         .head(&ObjectPath::from(VACUUMED))
         .await
     {
-        Ok(meta) => Some(SystemTime::from(meta.last_modified)),
-        Err(ObjectStoreError::NotFound { .. }) => None,
-        Err(error) => return Err(error.into()),
-    };
-    Ok(due(recorded, SystemTime::now()))
+        Ok(meta) => Ok(Some(SystemTime::from(meta.last_modified))),
+        Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the table read through `log_store` is due a vacuum and log cleanup: it has
+/// never recorded one (see [`VACUUMED`]), or recorded one [`VACUUM_EVERY`] ago or more.
+#[cfg(test)]
+pub(super) async fn vacuum_due(log_store: &LogStoreRef) -> Result<bool, DeltaTableError> {
+    Ok(due(read_vacuumed(log_store).await?, SystemTime::now()))
 }
 
 /// Whether a vacuum last recorded at `recorded`, if ever, is due again at `now`. One
@@ -288,6 +384,18 @@ pub(super) async fn compact(
         );
     }
     Ok(compacted)
+}
+
+/// The newest partition nothing at `tip` or after can still write to, `None` before
+/// partition `0` has finished.
+fn newest_finished_partition(tip: u64, width: u64, window: UndoWindow) -> Option<i64> {
+    if width == 0 {
+        return None;
+    }
+    let finished_end = tip.checked_sub(window.blocks() as u64)?;
+    let count = finished_end / width;
+    let newest = count.checked_sub(1)?;
+    i64::try_from(newest).ok()
 }
 
 /// Whether nothing at `tip` or after can still write to `partition`, `width` heights

@@ -126,7 +126,7 @@ impl DeltaSink {
                 .lakes
                 .iter()
                 .filter(|lake| arrow::partitioned(&lake.def).is_some())
-                .map(|lake| (lake.def.name.clone(), lake.table.log_store(), lake.width))
+                .map(maintenance::Target::for_lake)
                 .collect();
             let retention = Duration::from_hours(settings.vacuum_retention_hours.max(1));
             sink.maintenance = Some(maintenance::spawn(
@@ -253,6 +253,7 @@ async fn open_table_optional(
         checkpointed: 0,
         checkpoints,
         reopened: Arc::default(),
+        commits: Arc::new(AtomicU64::new(1)),
     }))
 }
 
@@ -334,6 +335,7 @@ pub(super) async fn open_table(
         checkpointed,
         checkpoints,
         reopened: Arc::default(),
+        commits: Arc::new(AtomicU64::new(1)),
     })
 }
 
