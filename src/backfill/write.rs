@@ -91,6 +91,13 @@ impl Database {
     }
 
     /// Whether a Postgres database store is configured for this backfill.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_self,
+            reason = "a build without postgres has no database store"
+        )
+    )]
     const fn is_enabled(&self) -> bool {
         #[cfg(feature = "postgres")]
         {

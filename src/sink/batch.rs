@@ -302,6 +302,7 @@ impl Batch {
     }
 
     /// How many rows are buffered.
+    #[cfg(any(feature = "duckdb", feature = "postgres", test))]
     pub(super) fn len(&self) -> usize {
         self.rows.len() + self.block.len()
     }
