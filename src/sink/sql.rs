@@ -132,16 +132,19 @@ fn index_name(table: &str, index: &Index) -> String {
     fit_identifier(format!("{table}_{}_index", index.columns.join("_")))
 }
 
-/// Merges `staging` into `table`, replacing a row whose primary key is already stored.
+/// Primary key of a declaratively partitioned table (PostgreSQL requires the partition key).
+pub(crate) const PARTITIONED_KEY: &[&str] = &["chain", "dedupe_key", "block_timestamp"];
+
+/// Merges `staging` into `table`, replacing a row whose primary key (`key`) is already stored.
 ///
 /// The staging table holds each key once, so the conflict clause only meets rows an
 /// earlier batch wrote.
-pub(crate) fn upsert<D: Dialect>(table: &TableDef, staging: &str) -> String {
+pub(crate) fn upsert<D: Dialect>(table: &TableDef, staging: &str, key: &[&str]) -> String {
     let columns = column_list(table);
     let assignments = table
         .columns
         .iter()
-        .filter(|column| !PRIMARY_KEY.contains(&column.name.as_ref()))
+        .filter(|column| !key.contains(&column.name.as_ref()))
         .map(|column| {
             let name = ident(&column.name);
             format!("{name} = EXCLUDED.{name}")
@@ -153,7 +156,7 @@ pub(crate) fn upsert<D: Dialect>(table: &TableDef, staging: &str) -> String {
          ON CONFLICT ({}) DO UPDATE SET {assignments}",
         ident(&table.name),
         D::staging(staging),
-        list(PRIMARY_KEY)
+        list(key)
     )
 }
 

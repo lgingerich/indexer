@@ -25,17 +25,17 @@
 #[cfg(test)]
 pub(crate) mod contract;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::sink::batch::Batch;
-use crate::sink::sql::{self, Dialect};
+use crate::sink::sql::{self, Dialect, PARTITIONED_KEY};
 use crate::sink::store_error::{
     self, ColumnDrift, EngineError, InvalidStoredValue, Operation, StoreError,
 };
 use crate::sink::table::{
-    CONTRACT_COLUMNS, HANDOFF_COLUMNS, LEDGER_COLUMNS, Row, Schema, Session, Table, TableDef,
-    TableError, TableId, Value,
+    CONTRACT_COLUMNS, HANDOFF_COLUMNS, LEDGER_COLUMNS, PRIMARY_KEY, Row, Schema, Session, Table,
+    TableDef, TableError, TableId, Value,
 };
 use crate::sink::{EnvelopeSink, Restored, SinkError, Store, StoredContract};
 use crate::window::UndoWindow;
@@ -68,6 +68,14 @@ pub trait Engine: Send {
         staging: &str,
         rows: &[&Row],
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Names of tables in the current schema that are declaratively partitioned (`relkind = 'p'`),
+    /// whose primary key includes `block_timestamp`.
+    fn partitioned_tables(
+        &mut self,
+    ) -> impl Future<Output = Result<HashSet<String>, EngineError>> + Send {
+        std::future::ready(Ok(HashSet::new()))
+    }
 
     /// After a failed write, restores the engine's connection if the server closed it,
     /// returning whether it did, so the write can be retried on the new one. An engine
@@ -109,9 +117,14 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn new<D: Dialect>(position: usize, def: &Arc<TableDef>) -> Self {
+    fn new<D: Dialect>(position: usize, def: &Arc<TableDef>, partitioned: bool) -> Self {
         let staging = format!("staging_{position}");
-        let merge = sql::upsert::<D>(def, &staging);
+        let key = if partitioned {
+            PARTITIONED_KEY
+        } else {
+            PRIMARY_KEY
+        };
+        let merge = sql::upsert::<D>(def, &staging, key);
         let clear_staging = D::clear_staging(&staging);
         Self {
             create_staging: D::create_staging(def, &staging),
@@ -237,13 +250,19 @@ impl<E: Engine> SqlStore<E> {
         for def in schema.tables() {
             check::<E::Dialect>(def, stored.get(&def.name).map_or(&[], Vec::as_slice))?;
         }
+        let partitioned = engine
+            .partitioned_tables()
+            .await
+            .map_err(StoreError::engine(Operation::Describe, Some(namespace)))?;
         let mut store = Self {
             engine,
             tables: schema
                 .tables()
                 .iter()
                 .enumerate()
-                .map(|(position, def)| Prepared::new::<E::Dialect>(position, def))
+                .map(|(position, def)| {
+                    Prepared::new::<E::Dialect>(position, def, partitioned.contains(&def.name))
+                })
                 .collect(),
             reads: Reads::new(&schema)?,
             batch: Batch::new(schema, ChainId::new(chain)),

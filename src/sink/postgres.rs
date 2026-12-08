@@ -9,7 +9,7 @@
 //! Connection strings accept the driver's URL or keyword syntax; TLS uses platform
 //! certificate validation and the connection's `sslmode`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -454,6 +454,23 @@ fn to_sql(values: &[Value]) -> Vec<&(dyn ToSql + Sync)> {
 
 impl Engine for Postgres {
     type Dialect = Self;
+
+    async fn partitioned_tables(&mut self) -> Result<HashSet<String>, EngineError> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.relname FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = current_schema() AND c.relkind = 'p'",
+                &[],
+            )
+            .await
+            .map_err(pg)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
+    }
 
     async fn execute(&mut self, sql: &str, params: &[Value]) -> Result<(), EngineError> {
         if params.is_empty() {
