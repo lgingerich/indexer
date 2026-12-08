@@ -119,10 +119,10 @@ struct Prepared {
 impl Prepared {
     fn new<D: Dialect>(position: usize, def: &Arc<TableDef>, partitioned: bool) -> Self {
         let staging = format!("staging_{position}");
-        let key = if partitioned {
+        let key: &[&str] = if partitioned {
             PARTITIONED_KEY
         } else {
-            PRIMARY_KEY
+            &PRIMARY_KEY
         };
         let merge = sql::upsert::<D>(def, &staging, key);
         let clear_staging = D::clear_staging(&staging);
@@ -253,7 +253,7 @@ impl<E: Engine> SqlStore<E> {
         let partitioned = engine
             .partitioned_tables()
             .await
-            .map_err(StoreError::engine(Operation::Describe, Some(namespace)))?;
+            .map_err(StoreError::engine(Operation::Open, Some(namespace)))?;
         let mut store = Self {
             engine,
             tables: schema

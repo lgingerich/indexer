@@ -156,7 +156,7 @@ pub(crate) fn upsert<D: Dialect>(table: &TableDef, staging: &str, key: &[&str]) 
          ON CONFLICT ({}) DO UPDATE SET {assignments}",
         ident(&table.name),
         D::staging(staging),
-        list(key)
+        list(key.iter().copied())
     )
 }
 
