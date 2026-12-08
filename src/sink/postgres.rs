@@ -345,7 +345,7 @@ impl Dialect for Postgres {
          format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
          JOIN pg_class c ON c.oid = a.attrelid \
          WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema()) \
-         AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped \
+         AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY c.relname, a.attnum";
 
     fn any_of(column: &str, param: &str) -> String {
