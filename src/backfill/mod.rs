@@ -194,7 +194,7 @@ pub async fn backfill(settings: &BackfillSettings) -> Result<Backfilled, Backfil
     let protocols: Vec<String> = catalog
         .entries
         .iter()
-        .map(|entry| entry.protocol.clone())
+        .map(|entry| entry.protocol.to_string())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -241,8 +241,7 @@ async fn fill(
     let before_lake = catalog.before_lake();
     let mut decoder = Decoder::new(catalog, []);
     let (lake, run) = (&settings.lake, &settings.run);
-    let open = || LogReader::open(lake, &schema, chain.as_str(), derives);
-    let mut reader = open().await?;
+    let mut reader = LogReader::open(lake, &schema, chain.as_str(), derives).await?;
     let bound = reader.bound().ok_or(BackfillError::EmptyLedger)?;
     if let Some(to) = run.to
         && to > bound
@@ -290,7 +289,7 @@ async fn fill(
         let below = session.map_or(bound, |session| session.block_number.saturating_sub(1));
         let blocks = from..=fixed.map_or(below, |to| below.min(to));
         let hypersync = run.hypersync.as_ref();
-        let found = discover(&mut decoder, &reader, hypersync, blocks, streams).await?;
+        let found = discover(chain, &mut decoder, &reader, hypersync, blocks, streams).await?;
         done.discovered = found.len();
         let handed = match fixed.filter(|_| run.out.is_some()) {
             None => {
@@ -320,7 +319,7 @@ async fn fill(
         done.rerun_through = Some(needed).filter(|&through| through > to);
         to
     } else {
-        let settled = settle(chain, &coverage, open, reader, &mut database, needed, lock);
+        let settled = settle(chain, &coverage, reader, &mut database, needed, lock);
         let to;
         (reader, to) = settled.await?;
         to
@@ -376,31 +375,32 @@ async fn running_restart(
 
 /// Waits, holding the lease `lock`, until the lake's bound reaches `needed` and where the
 /// running indexer's current run decodes from, as `coverage` reads it from the lake and
-/// `database`, reading the lake again with `open` every [`BOUND_POLL`]. Returns the lake
-/// as last read, and its bound, the block to fill through. A restart of the running
-/// indexer while it waits moves where it decodes from on, which it then waits for.
+/// `database`, refreshing only the ledger and session every [`BOUND_POLL`]. Returns the
+/// lake as last read, with `logs` and `transactions` refreshed once settled, and its
+/// bound, the block to fill through. A restart of the running indexer while it waits
+/// moves where it decodes from on, which it then waits for.
 ///
 /// # Errors
 ///
 /// As [`Coverage::restart`], when the running indexer no longer decodes the protocols
 /// as the backfill does; [`BackfillError::Lock`] for a lease taken over; and
 /// [`BackfillError::Store`] for a lake that cannot be read.
-async fn settle<F>(
+async fn settle(
     chain: &ChainId,
     coverage: &Coverage<'_>,
-    open: impl Fn() -> F,
     mut reader: LogReader,
     database: &mut Database,
     needed: u64,
     lock: &RunLock,
-) -> Result<(LogReader, u64), BackfillError>
-where
-    F: Future<Output = Result<LogReader, crate::sink::StoreError>>,
-{
+) -> Result<(LogReader, u64), BackfillError> {
+    let mut waited = false;
     loop {
         let bound = reader.bound().ok_or(BackfillError::EmptyLedger)?;
         let needed = needed.max(coverage.restart(&reader, database).await?);
         if bound >= needed {
+            if waited {
+                reader.refresh_logs().await?;
+            }
             return Ok((reader, bound));
         }
         info!(%chain, bound, needed, blocks = needed - bound,
@@ -408,7 +408,8 @@ where
              four ledger windows");
         lock.check()?;
         tokio::time::sleep(BOUND_POLL).await;
-        reader = open().await?;
+        reader.refresh_tip().await?;
+        waited = true;
     }
 }
 

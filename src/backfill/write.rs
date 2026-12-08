@@ -90,6 +90,18 @@ impl Database {
         Ok(None)
     }
 
+    /// Whether a Postgres database store is configured for this backfill.
+    const fn is_enabled(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            self.store.is_some()
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            false
+        }
+    }
+
     /// Upserts `events`, decoded and derived records, into the tables the store routes, in
     /// one transaction.
     #[cfg_attr(
@@ -250,11 +262,23 @@ impl Writer<'_> {
         .await?;
         self.lock.check()?;
         let rows = rows(chain, self.schema, &events)?;
-        let appended = self
-            .tables
-            .fill(blocks, self.protocols, rows, placement)
-            .await?;
-        self.database.fill(chain, events).await?;
+        let appended = if self.database.is_enabled() {
+            let (appended, ()) = tokio::try_join!(
+                async {
+                    self.tables
+                        .fill(blocks, self.protocols, rows, placement)
+                        .await
+                        .map_err(BackfillError::from)
+                },
+                self.database.fill(chain, events),
+            )?;
+            appended
+        } else {
+            drop(events);
+            self.tables
+                .fill(blocks, self.protocols, rows, placement)
+                .await?
+        };
         Ok((decoded, appended))
     }
 }
@@ -346,16 +370,7 @@ pub(super) fn rows(
 ) -> Result<Vec<Row>, BackfillError> {
     let mut rows = Vec::with_capacity(2 * events.len());
     for event in events {
-        if let Event::Decoded(record) = event {
-            rows.push(schema.event_row(chain, record)?.ok_or_else(|| {
-                BackfillError::UnknownEvent {
-                    protocol: record.protocol.clone(),
-                    contract: record.contract.clone(),
-                    event: record.name.clone(),
-                }
-            })?);
-        }
-        rows.push(schema.row(chain, event)?);
+        schema.push_rows(chain, event, false, |row| rows.push(row))?;
     }
     Ok(rows)
 }
@@ -389,19 +404,16 @@ pub(super) async fn derive(
         }
         _ => HashMap::new(),
     };
+    let senders: HashMap<_, Sent> = senders
+        .into_iter()
+        .map(|(hash, (from, to, input))| (hash, Sent::new(hash, from, to, input)))
+        .collect();
     let mut events = Vec::with_capacity(found.len());
     let mut unsent = 0_usize;
-    for Record { decoded, event } in found {
+    for Record { decoded, event, .. } in found {
         let rows = if derives {
-            let sent = senders
-                .get(&decoded.transaction_hash)
-                .map(|(from, to, input)| Sent {
-                    hash: decoded.transaction_hash,
-                    from: *from,
-                    to: *to,
-                    input: input.clone(),
-                });
-            let rows = decoder.derive(chain, event, &decoded, sent.as_ref())?;
+            let sent = senders.get(&decoded.transaction_hash);
+            let rows = decoder.derive(chain, event, &decoded, sent)?;
             if sent.is_none() && !rows.is_empty() {
                 unsent += 1;
             }
@@ -435,18 +447,12 @@ pub(super) fn decode_all(
     tokio::task::block_in_place(|| {
         let mut records = Vec::new();
         for log in logs {
-            let Some((record, claims)) = decoder.decode(log) else {
+            let Some((record, claims)) = decoder.decode_checked(chain, log, false)? else {
                 continue;
             };
             decoder.admit(claims);
-            match record {
-                Ok(record) => records.push(record),
-                Err(error) if error.is_invariant() => return Err(error.into()),
-                Err(error) => {
-                    warn!(%chain, address = %log.address, block = log.block_number,
-                        transaction = %log.transaction_hash, log_index = log.log_index,
-                        selector = ?log.topic0, ?error, "log decode failed; skipped");
-                }
+            if let Some(record) = record {
+                records.push(record);
             }
         }
         Ok(records)

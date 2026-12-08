@@ -21,10 +21,11 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
 use alloy_primitives::U256;
 use deltalake::arrow::array::{
     ArrayRef, BooleanArray, Decimal128Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    StringBuilder, TimestampMicrosecondArray,
 };
 use deltalake::arrow::buffer::{NullBuffer, OffsetBuffer};
 use deltalake::arrow::datatypes::{DataType as ArrowType, Field, Schema as ArrowSchema};
@@ -110,16 +111,15 @@ pub(super) fn record_batch(
     schema: &Arc<ArrowSchema>,
     def: &TableDef,
     width: u64,
-    rows: &[&Row],
+    rows: &[Row],
 ) -> Result<RecordBatch, ArrowError> {
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     for (position, column) in def.columns.iter().enumerate() {
-        let values: Vec<&Value> = rows.iter().map(|row| &row.values()[position]).collect();
         columns.push(array(
             &def.name,
             column.kind,
             schema.field(position),
-            &values,
+            ColumnValues::Rows { rows, position },
         )?);
     }
     if let Some(height) = partitioned(def) {
@@ -143,12 +143,36 @@ pub(super) fn partition_of(height: u64, width: u64) -> i64 {
     i64::try_from(height / width.max(1)).unwrap_or(i64::MAX)
 }
 
+/// A column's values without allocating an intermediate `Vec<&Value>` for top-level rows.
+#[derive(Clone, Copy)]
+enum ColumnValues<'a> {
+    Rows { rows: &'a [Row], position: usize },
+    Slice(&'a [&'a Value]),
+}
+
+impl<'a> ColumnValues<'a> {
+    const fn len(self) -> usize {
+        match self {
+            Self::Rows { rows, .. } => rows.len(),
+            Self::Slice(slice) => slice.len(),
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a Value> {
+        let len = self.len();
+        (0..len).map(move |i| match self {
+            Self::Rows { rows, position } => &rows[i].values()[position],
+            Self::Slice(slice) => slice[i],
+        })
+    }
+}
+
 /// One column's array: `values` as `kind`, typed as `field` says.
 fn array(
     table: &str,
     kind: ColumnType,
     field: &Field,
-    values: &[&Value],
+    values: ColumnValues<'_>,
 ) -> Result<ArrayRef, ArrowError> {
     let wrong = || invalid(table, field.name());
     Ok(match kind {
@@ -167,17 +191,25 @@ fn array(
                 _ => None,
             },
         )?),
-        ColumnType::BigInt => Arc::new(column::<StringArray, _>(
-            values,
-            wrong,
-            |value| match value {
-                Value::BigInt {
-                    negative,
-                    magnitude,
-                } => Some(decimal_text(*negative, *magnitude)),
-                _ => None,
-            },
-        )?),
+        ColumnType::BigInt => {
+            let mut builder = StringBuilder::with_capacity(values.len(), values.len() * 24);
+            let mut scratch = String::with_capacity(80);
+            for value in values.iter() {
+                match value {
+                    Value::Null => builder.append_null(),
+                    Value::BigInt {
+                        negative,
+                        magnitude,
+                    } => {
+                        scratch.clear();
+                        Value::write_bigint(*negative, *magnitude, &mut scratch);
+                        builder.append_value(&scratch);
+                    }
+                    _ => return Err(wrong()),
+                }
+            }
+            Arc::new(builder.finish())
+        }
         ColumnType::Text | ColumnType::Document => Arc::new(column::<StringArray, _>(
             values,
             wrong,
@@ -208,7 +240,7 @@ fn array(
             let mut lengths = Vec::with_capacity(values.len());
             let mut present = Vec::with_capacity(values.len());
             let mut elements = Vec::new();
-            for value in values {
+            for value in values.iter() {
                 match value {
                     Value::Null => {
                         lengths.push(0);
@@ -225,7 +257,12 @@ fn array(
             Arc::new(ListArray::try_new(
                 Arc::clone(element_field),
                 OffsetBuffer::from_lengths(lengths),
-                array(table, *element, element_field, &elements)?,
+                array(
+                    table,
+                    *element,
+                    element_field,
+                    ColumnValues::Slice(&elements),
+                )?,
                 Some(NullBuffer::from(present)),
             )?)
         }
@@ -235,7 +272,7 @@ fn array(
 /// A column of scalars: `Null` as null, and every other value as `item` reads it, which
 /// is `None` for a value of another type.
 fn column<'a, A, T>(
-    values: &[&'a Value],
+    values: ColumnValues<'a>,
     wrong: impl Fn() -> ArrowError,
     item: impl Fn(&'a Value) -> Option<T>,
 ) -> Result<A, ArrowError>
@@ -252,12 +289,11 @@ where
 }
 
 /// An integer as signed decimal text: what a `BigInt` column holds.
+#[cfg(test)]
 pub(super) fn decimal_text(negative: bool, magnitude: U256) -> String {
-    if negative && !magnitude.is_zero() {
-        format!("-{magnitude}")
-    } else {
-        magnitude.to_string()
-    }
+    let mut out = String::new();
+    Value::write_bigint(negative, magnitude, &mut out);
+    out
 }
 
 fn invalid(table: &str, column: &str) -> ArrowError {

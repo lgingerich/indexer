@@ -112,9 +112,11 @@ impl Handoffs {
         }
         let recorded = self.joining.len();
         self.joining_contracts.clear();
-        for (handoff, _) in std::mem::take(&mut self.joining) {
-            self.recorded
-                .insert(handoff.address, stamped(&handoff, block));
+        for (mut handoff, _) in std::mem::take(&mut self.joining) {
+            handoff.block_number = block.height;
+            handoff.block_hash = block.hash;
+            handoff.block_timestamp = block.timestamp;
+            self.recorded.insert(handoff.address, handoff);
         }
         info!(
             contracts = recorded,

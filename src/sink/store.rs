@@ -100,8 +100,7 @@ struct Prepared {
     /// an identifier limit.
     staging: String,
     create_staging: String,
-    merge: String,
-    clear_staging: String,
+    merge_and_clear: String,
     /// Rows loaded into the staging table since it was created or last vacuumed.
     staged: usize,
     delete: Option<String>,
@@ -112,10 +111,11 @@ struct Prepared {
 impl Prepared {
     fn new<D: Dialect>(position: usize, def: &Arc<TableDef>) -> Self {
         let staging = format!("staging_{position}");
+        let merge = sql::upsert::<D>(def, &staging);
+        let clear_staging = D::clear_staging(&staging);
         Self {
             create_staging: D::create_staging(def, &staging),
-            merge: sql::upsert::<D>(def, &staging),
-            clear_staging: D::clear_staging(&staging),
+            merge_and_clear: format!("{merge}; {clear_staging}"),
             staged: 0,
             delete: sql::delete_blocks::<D>(def),
             delete_above: sql::delete_above(def),
@@ -533,13 +533,9 @@ impl<E: Engine> SqlStore<E> {
                 .await
                 .map_err(StoreError::engine(Operation::Stage, name))?;
             self.engine
-                .execute(&table.merge, &[])
+                .execute(&table.merge_and_clear, &[])
                 .await
                 .map_err(StoreError::engine(Operation::Merge, name))?;
-            self.engine
-                .execute(&table.clear_staging, &[])
-                .await
-                .map_err(StoreError::engine(Operation::Stage, name))?;
         }
         self.prune_ledger(tip).await
     }
@@ -575,6 +571,13 @@ impl<E: Engine> EnvelopeSink for SqlStore<E> {
     fn publish(
         &mut self,
         envelope: Envelope,
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        std::future::ready(self.batch.push(&envelope))
+    }
+
+    fn publish_shared(
+        &mut self,
+        envelope: Arc<Envelope>,
     ) -> impl Future<Output = Result<(), SinkError>> + Send {
         std::future::ready(self.batch.push(&envelope))
     }

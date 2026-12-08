@@ -20,7 +20,7 @@ use deltalake::arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray
 use deltalake::arrow::datatypes::{
     DataType as ArrowType, Field as ArrowField, Schema as ArrowSchema,
 };
-use deltalake::datafusion::prelude::{SessionContext, ident};
+use deltalake::datafusion::prelude::ident;
 use deltalake::kernel::{DataType, StructField, Transaction};
 use deltalake::protocol::SaveMode;
 use tokio::sync::oneshot;
@@ -366,7 +366,7 @@ async fn open(storage: &Storage, uri: &str) -> Result<DeltaTable, StoreError> {
 /// The newest change to the lease, `None` before the first.
 async fn latest(table: &DeltaTable) -> Result<Option<Lease>, StoreError> {
     let read = async {
-        let ctx = SessionContext::new();
+        let ctx = super::lake::session_context(None);
         table.update_datafusion_session(&ctx.state())?;
         let batches = ctx
             .read_table(table.table_provider().await?)?
@@ -435,7 +435,7 @@ async fn commit(table: DeltaTable, lease: &Lease) -> Result<DeltaTable, StoreErr
     .map_err(StoreError::engine(Operation::Append, Some(TABLE)))?;
     table
         .write(vec![batch])
-        .with_save_mode(SaveMode::Append)
+        .with_save_mode(SaveMode::Overwrite)
         .with_commit_properties(
             commit_properties()
                 .with_application_transaction(Transaction::new(APP_ID, lease.sequence)),

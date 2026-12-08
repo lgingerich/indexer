@@ -65,6 +65,9 @@
 //! envelope is pinned by `every_variant_round_trips_through_json_with_unique_keys` in
 //! [`crate::wire::envelope`].
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use alloy_primitives::{Address, B64, B256, BlockHash, Bloom, Bytes, TxHash, U256};
 use alloy_rpc_types_eth::{AccessList, SignedAuthorization, Withdrawal};
 use serde::{Deserialize, Serialize};
@@ -359,6 +362,16 @@ impl Log {
     }
 }
 
+/// Display wrapper for a log's natural key prefix (`block_hash:transaction_hash:log_index`),
+/// avoiding an intermediate `String` allocation when embedded in a larger `dedupe_key`.
+struct LogKey(B256, TxHash, u64);
+
+impl std::fmt::Display for LogKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.0, self.1, self.2)
+    }
+}
+
 /// The natural key of a log: `block_hash:transaction_hash:log_index`.
 ///
 /// One function rather than a `format!` on [`Log`] and another on each record produced
@@ -366,7 +379,7 @@ impl Log {
 /// prefix, so the two must be byte-identical, and separate literals drift.
 #[must_use]
 pub fn log_key(block_hash: B256, transaction_hash: TxHash, log_index: u64) -> String {
-    format!("{block_hash}:{transaction_hash}:{log_index}")
+    LogKey(block_hash, transaction_hash, log_index).to_string()
 }
 
 /// One decoded event argument: its ABI position, name, declared type, and value.
@@ -380,9 +393,9 @@ pub struct DecodedArg {
     /// Zero-based position in the complete event input list.
     pub position: usize,
     /// The parameter name from the ABI, for example `amount0`; may be empty.
-    pub name: String,
+    pub name: Arc<str>,
     /// The declared ABI type, including recursive tuple component metadata.
-    pub abi_type: AbiType,
+    pub abi_type: Arc<AbiType>,
     /// The decoded value, or an opaque hash when an indexed value is not recoverable.
     pub value: TypedValue,
 }
@@ -409,7 +422,7 @@ pub struct Decoded {
     /// and event selector are unchanged.
     pub event_id: B256,
     /// The event name from the ABI, for example `Transfer`.
-    pub name: String,
+    pub name: Arc<str>,
     /// The contract that emitted the log.
     pub address: Address,
     /// What the contract is, from its protocol manifest, for example `uniswap_v3`.
@@ -424,14 +437,14 @@ pub struct Decoded {
     /// trades, how many decimals it has — and on modeling choices that change for
     /// reasons the decoder should not care about. The decoder supplies the protocol as
     /// a fact; the projection supplies the dataset.
-    pub protocol: String,
+    pub protocol: Arc<str>,
     /// Which of the protocol's contracts emitted it, from its manifest, for example
     /// `UniswapV3Pool`.
     ///
     /// With the protocol and the event, this names the one typed table the record is
     /// also stored in: two contracts of a protocol may emit the same event, and each
     /// gets its own table.
-    pub contract: String,
+    pub contract: Arc<str>,
     /// The event selector, `keccak256` of its signature.
     ///
     /// [`B256::ZERO`] for an anonymous event, which has no selector in `topic0`. A
@@ -443,7 +456,7 @@ pub struct Decoded {
     ///
     /// Carried because a selector alone is not a readable name, and a consumer
     /// debugging a decode should not have to compute one back from the selector.
-    pub signature: String,
+    pub signature: Arc<str>,
     /// Whether the ABI declares this event anonymous.
     ///
     /// An anonymous event's `topic0` is its first indexed argument rather than a
@@ -493,7 +506,7 @@ impl Decoded {
     pub fn dedupe_key(&self) -> String {
         format!(
             "{}:{}:{}:decoded",
-            log_key(self.block_hash, self.transaction_hash, self.log_index),
+            LogKey(self.block_hash, self.transaction_hash, self.log_index),
             self.selector,
             self.event_id
         )
@@ -550,7 +563,7 @@ impl Contract {
         // lowercase hex like the node's own encoding.
         format!(
             "{}:{:#x}:contract",
-            log_key(self.block_hash, self.transaction_hash, self.log_index),
+            LogKey(self.block_hash, self.transaction_hash, self.log_index),
             self.address
         )
     }
@@ -569,7 +582,7 @@ impl Contract {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Derived {
     /// The derived table, for example `metric_v1_swaps`.
-    pub table: String,
+    pub table: Cow<'static, str>,
     /// The contract that emitted the log.
     pub address: Address,
     /// The transaction that emitted the log.
@@ -608,7 +621,7 @@ impl Derived {
     pub fn dedupe_key(&self) -> String {
         format!(
             "{}:{}:{}",
-            log_key(self.block_hash, self.transaction_hash, self.log_index),
+            LogKey(self.block_hash, self.transaction_hash, self.log_index),
             self.table,
             self.row
         )
@@ -619,7 +632,7 @@ impl Derived {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedField {
     /// The column, for example `amount0_raw`.
-    pub name: String,
+    pub name: Cow<'static, str>,
     /// The value, typed as the decoded arguments are.
     pub value: TypedValue,
 }

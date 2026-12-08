@@ -43,13 +43,13 @@ fn a_decoded_records_key_extends_its_raw_logs_key() {
         ..Log::default()
     };
     let decoded = Decoded {
-        name: "Swap".to_owned(),
+        name: "Swap".into(),
         address: Address::from([0xd0; 20]),
-        protocol: "uniswap_v3".to_owned(),
-        contract: "UniswapV3Pool".to_owned(),
+        protocol: "uniswap_v3".into(),
+        contract: "UniswapV3Pool".into(),
         event_id: hash(0x08),
         selector: hash(0x07),
-        signature: "Swap(address,address,int256,int256,uint160,uint128,int24)".to_owned(),
+        signature: "Swap(address,address,int256,int256,uint160,uint128,int24)".into(),
         anonymous: false,
         transaction_hash: log.transaction_hash,
         transaction_index: 12,
@@ -112,13 +112,13 @@ fn every_dedupe_key_is_the_documented_shape() {
     );
     assert_eq!(
         Event::Decoded(Box::new(Decoded {
-            name: "Swap".to_owned(),
+            name: "Swap".into(),
             address: Address::from([0xd0; 20]),
-            protocol: "uniswap_v3".to_owned(),
-            contract: "UniswapV3Pool".to_owned(),
+            protocol: "uniswap_v3".into(),
+            contract: "UniswapV3Pool".into(),
             event_id: hash(0x08),
             selector,
-            signature: "Swap(address)".to_owned(),
+            signature: "Swap(address)".into(),
             anonymous: false,
             transaction_hash: tx,
             transaction_index: 0,
@@ -173,8 +173,8 @@ fn every_variant_fully_populated() -> Vec<Event> {
     let address = Address::from([0xd0; 20]);
     let typed = |value: TypedValue| DecodedArg {
         position: 0,
-        name: "value".to_owned(),
-        abi_type: AbiType {
+        name: "value".into(),
+        abi_type: std::sync::Arc::new(AbiType {
             kind: "tuple".to_owned(),
             components: vec![AbiComponent {
                 name: "inner".to_owned(),
@@ -183,7 +183,7 @@ fn every_variant_fully_populated() -> Vec<Event> {
                     components: Vec::new(),
                 },
             }],
-        },
+        }),
         value,
     };
     let block = Block {
@@ -291,12 +291,12 @@ fn every_variant_fully_populated() -> Vec<Event> {
     };
     let decoded = Decoded {
         event_id: hash(0x08),
-        name: "Swap".to_owned(),
+        name: "Swap".into(),
         address,
-        protocol: "uniswap_v3".to_owned(),
-        contract: "UniswapV3Pool".to_owned(),
+        protocol: "uniswap_v3".into(),
+        contract: "UniswapV3Pool".into(),
         selector: hash(0x18),
-        signature: "Swap(address)".to_owned(),
+        signature: "Swap(address)".into(),
         anonymous: false,
         transaction_hash: tx,
         transaction_index: 2,
@@ -342,7 +342,7 @@ fn every_variant_fully_populated() -> Vec<Event> {
         block_timestamp: 1_700_000_000,
     };
     let derived = Derived {
-        table: "metric_v1_swaps".to_owned(),
+        table: "metric_v1_swaps".into(),
         address,
         transaction_hash: tx,
         transaction_index: 2,
@@ -351,7 +351,7 @@ fn every_variant_fully_populated() -> Vec<Event> {
         transaction_from_address: Some(Address::from([0xd3; 20])),
         transaction_to_address: Some(Address::from([0xd4; 20])),
         fields: vec![DerivedField {
-            name: "amount0_raw".to_owned(),
+            name: "amount0_raw".into(),
             value: TypedValue::Int {
                 value: I256::MINUS_ONE,
                 bits: 256,
@@ -481,7 +481,7 @@ fn a_derived_rows_dedupe_key_is_the_documented_shape() {
     let (block_hex, tx_hex) = ("aa".repeat(32), "bb".repeat(32));
     assert_eq!(
         Event::Derived(Box::new(Derived {
-            table: "metric_v1_swaps".to_owned(),
+            table: "metric_v1_swaps".into(),
             address: Address::from([0xd0; 20]),
             transaction_hash: tx,
             transaction_index: 0,

@@ -41,7 +41,11 @@ pub(in crate::decode) const POOL_BINS: Derivation = Derivation {
 };
 
 /// A `PoolCreated`'s rows, one per bin from the lowest to the highest.
-fn pool_bins(decoded: &Decoded, _: usize, _: Option<&[u8]>) -> Result<Vec<Row>, DeriveError> {
+fn pool_bins(
+    decoded: &Decoded,
+    _: usize,
+    _: Option<&super::super::Sent>,
+) -> Result<Vec<Row>, DeriveError> {
     let pool = address(decoded, 0, "poolAddress")?;
     let bin0_lower = int(decoded, 18, "curBinDistFromProvidedPriceE6", 24)?;
     let above = ladder_side(

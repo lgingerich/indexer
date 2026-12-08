@@ -46,7 +46,7 @@ pub(in crate::decode) const LIQUIDITY: Derivation = Derivation {
 fn liquidity(
     decoded: &Decoded,
     signature: usize,
-    _: Option<&[u8]>,
+    _: Option<&super::super::Sent>,
 ) -> Result<Vec<Row>, DeriveError> {
     let removed = signature == 1;
     let direction = if removed { "remove" } else { "add" };

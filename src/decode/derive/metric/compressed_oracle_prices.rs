@@ -69,11 +69,31 @@ const CODEBOOK: [u16; 256] = [
     9628, 9778, 9928, 10000, 10000, 10000, 10000, 10000,
 ];
 
+/// Indexes the newest slot word (by `timestamp_ms`) per slot byte in `input` once per
+/// transaction.
+pub(in crate::decode::derive) fn index_slots(
+    input: &[u8],
+) -> std::collections::HashMap<u8, ([u8; 32], u64)> {
+    let mut best: std::collections::HashMap<u8, ([u8; 32], u64)> = std::collections::HashMap::new();
+    for word in words(input) {
+        let slot = word[31];
+        let ts = timestamp_ms(word);
+        best.entry(slot)
+            .and_modify(|entry| {
+                if ts > entry.1 {
+                    *entry = (*word, ts);
+                }
+            })
+            .or_insert((*word, ts));
+    }
+    best
+}
+
 /// A `FeedUpdated`'s row.
 fn compressed_price(
     decoded: &Decoded,
     _: usize,
-    input: Option<&[u8]>,
+    sent: Option<&super::super::Sent>,
 ) -> Result<Vec<Row>, DeriveError> {
     let id = fixed_bytes(decoded, 0, "feedId", 32)?;
     let (Some(&slot), Some(&position)) = (id.get(30), id.get(31)) else {
@@ -83,15 +103,12 @@ fn compressed_price(
     if position >= PER_SLOT {
         return Err(element(0, "feedId", "a compressed feed id"));
     }
-    let input = input.ok_or(DeriveError::Input {
+    let sent = sent.ok_or(DeriveError::Input {
         reason: "was not fetched",
     })?;
-    let word = words(input)
-        .filter(|word| word[31] == slot)
-        .max_by_key(|word| timestamp_ms(word))
-        .ok_or(DeriveError::Input {
-            reason: "holds no push of the feed's slot",
-        })?;
+    let (word, ts) = sent.compressed_slot(slot).ok_or(DeriveError::Input {
+        reason: "holds no push of the feed's slot",
+    })?;
     let feed = &word[6 * position..6 * position + 6];
     let packed = u32::from_be_bytes([feed[0], feed[1], feed[2], feed[3]]);
     if packed == 0 || (feed[4], feed[5]) == (0xff, 0xff) {
@@ -113,10 +130,7 @@ fn compressed_price(
         ("price_e8", unsigned(U256::from(price), 64)),
         ("spread0", unsigned(spread(feed[4]), 16)),
         ("spread1", unsigned(spread(feed[5]), 16)),
-        (
-            "feed_timestamp_ms",
-            unsigned(U256::from(timestamp_ms(word)), 56),
-        ),
+        ("feed_timestamp_ms", unsigned(U256::from(ts), 56)),
     ]])
 }
 
@@ -151,7 +165,15 @@ mod tests {
     const FEED: B256 = b256!("0x279216df9114f7448b43de7056cbb31a01128013000000000000000000380000");
 
     fn row(feed: B256, input: Option<&[u8]>) -> Result<Vec<TypedValue>, DeriveError> {
-        let rows = (COMPRESSED_ORACLE_PRICES.derive)(&compressed_updated(feed), 0, input)?;
+        let sent = input.map(|bytes| {
+            crate::decode::derive::Sent::new(
+                B256::ZERO,
+                alloy_primitives::Address::ZERO,
+                None,
+                Bytes::copy_from_slice(bytes),
+            )
+        });
+        let rows = (COMPRESSED_ORACLE_PRICES.derive)(&compressed_updated(feed), 0, sent.as_ref())?;
         assert!(rows.len() <= 1);
         Ok(rows.into_iter().flatten().map(|(_, value)| value).collect())
     }

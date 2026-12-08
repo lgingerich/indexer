@@ -9,6 +9,7 @@
 //! Connection strings accept the driver's URL or keyword syntax; TLS uses platform
 //! certificate validation and the connection's `sslmode`.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +30,7 @@ use crate::sink::route::{StoreBackend, Tables};
 use crate::sink::sql::{self, Dialect, ident};
 use crate::sink::store::{Engine, SqlStore};
 use crate::sink::store_error::{EngineError, Operation, StoreError};
-use crate::sink::table::{ColumnType, Row, Schema, Table, TableDef, Value};
+use crate::sink::table::{ColumnType, Row, Schema, Table, TableDef, TableId, Value};
 use crate::window::UndoWindow;
 
 /// `PostgreSQL` connection and backlog batching settings for `[sink.postgres]`.
@@ -122,6 +123,8 @@ pub struct Postgres {
     /// How to connect again when the server closes the connection. Boxed: the parsed
     /// settings are most of the store's size, and read only on a reconnect.
     reconnect: Box<Reconnect>,
+    /// Cached `COPY ... FROM STDIN` statement and column types per table, built once.
+    copy_plans: HashMap<TableId, (String, Vec<Type>)>,
 }
 
 /// What connecting again needs: the parsed connection settings, the database schema the
@@ -186,6 +189,7 @@ impl PostgresSink {
                 namespace: namespace.to_owned(),
                 writer,
             }),
+            copy_plans: HashMap::new(),
         };
         let store = Self::new(engine, schema, chain, namespace, settings.undo_window).await?;
         tracing::info!("PostgreSQL storage opened");
@@ -480,18 +484,24 @@ impl Engine for Postgres {
         staging: &str,
         rows: &[&Row],
     ) -> Result<(), EngineError> {
-        let statement = format!(
-            "COPY {} ({}) FROM STDIN WITH (FORMAT binary)",
-            ident(staging),
-            sql::column_list(table)
-        );
-        let types: Vec<Type> = table
-            .columns
-            .iter()
-            .map(|column| pg_type(column.kind))
-            .collect::<Result<_, _>>()?;
-        let sink = self.client.copy_in(&statement).await.map_err(pg)?;
-        let writer = BinaryCopyInWriter::new(sink, &types);
+        let (statement, types) = match self.copy_plans.entry(table.id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let statement = format!(
+                    "COPY {} ({}) FROM STDIN WITH (FORMAT binary)",
+                    ident(staging),
+                    sql::column_list(table)
+                );
+                let types: Vec<Type> = table
+                    .columns
+                    .iter()
+                    .map(|column| pg_type(column.kind))
+                    .collect::<Result<_, _>>()?;
+                slot.insert((statement, types))
+            }
+        };
+        let sink = self.client.copy_in(statement.as_str()).await.map_err(pg)?;
+        let writer = BinaryCopyInWriter::new(sink, types);
         pin_mut!(writer);
         for row in rows {
             writer.as_mut().write_raw(row.values()).await.map_err(pg)?;
@@ -539,16 +549,43 @@ const POSTGRES_EPOCH_SECONDS: i64 = 946_684_800;
 ///
 /// A `uint256` needs at most twenty digits. Zero is the empty digit list `PostgreSQL`
 /// expects.
-fn write_numeric(negative: bool, magnitude: U256, out: &mut BytesMut) -> Result<(), String> {
+fn write_numeric(negative: bool, magnitude: U256, out: &mut BytesMut) {
     let base = U256::from(10_000_u16);
-    let mut digits = Vec::new();
+    let mut digits = [0_i16; 20];
+    let mut len = 0_usize;
     let mut value = magnitude;
     while !value.is_zero() {
         let (quotient, remainder) = value.div_rem(base);
-        digits.push(i16::try_from(remainder.to::<u16>()).map_err(|error| error.to_string())?);
+        // `remainder < 10_000`, which always fits in `i16`.
+        digits[len] = remainder.to::<u16>().cast_signed();
+        len += 1;
         value = quotient;
     }
-    let count = i16::try_from(digits.len()).map_err(|error| error.to_string())?;
+    write_numeric_digits(negative, &digits[..len], out);
+}
+
+/// Fast path of [`write_numeric`] for a 64-bit unsigned integer (at most 5 base-10_000
+/// digits, avoiding 256-bit division).
+fn write_numeric_u64(mut value: u64, out: &mut BytesMut) {
+    let mut digits = [0_i16; 5];
+    let mut len = 0_usize;
+    while value != 0 {
+        digits[len] = (value % 10_000) as i16;
+        len += 1;
+        value /= 10_000;
+    }
+    write_numeric_digits(false, &digits[..len], out);
+}
+
+/// Writes the binary header and big-endian base-10_000 `digits` (stored least-significant
+/// first) into `out`.
+fn write_numeric_digits(negative: bool, digits: &[i16], out: &mut BytesMut) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "at most 20 base-10_000 digits"
+    )]
+    let count = digits.len() as i16;
     out.put_i16(count);
     out.put_i16((count - 1).max(0));
     out.put_i16(if negative && count > 0 { 0x4000 } else { 0 });
@@ -556,7 +593,6 @@ fn write_numeric(negative: bool, magnitude: U256, out: &mut BytesMut) -> Result<
     for digit in digits.iter().rev() {
         out.put_i16(*digit);
     }
-    Ok(())
 }
 
 /// Reads an integral `NUMERIC`, the inverse of [`write_numeric`].
@@ -626,7 +662,7 @@ impl ToSql for Value {
         match (self, ty) {
             (Self::Null, _) => return Ok(IsNull::Yes),
             (Self::Uint(number), &Type::NUMERIC) => {
-                write_numeric(false, U256::from(*number), out)?;
+                write_numeric_u64(*number, out);
             }
             (
                 Self::BigInt {
@@ -634,7 +670,7 @@ impl ToSql for Value {
                     magnitude,
                 },
                 &Type::NUMERIC,
-            ) => write_numeric(*negative, *magnitude, out)?,
+            ) => write_numeric(*negative, *magnitude, out),
             (Self::Int(number), &Type::INT8) => out.put_i64(*number),
             (Self::Text(text), &Type::TEXT) => out.extend_from_slice(text.as_bytes()),
             (Self::Bool(flag), &Type::BOOL) => out.put_u8(u8::from(*flag)),

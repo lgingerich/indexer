@@ -56,6 +56,7 @@
 //! lowercase hex every key carries by `every_dedupe_key_is_the_documented_shape`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
@@ -75,13 +76,13 @@ pub const SCHEMA_VERSION: u16 = 1;
 /// Identifies the chain an event came from, for example `ethereum` or `solana`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ChainId(String);
+pub struct ChainId(Arc<str>);
 
 impl ChainId {
     /// Builds a chain identifier from any string-like value.
     #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+    pub fn new(name: impl AsRef<str>) -> Self {
+        Self(Arc::from(name.as_ref()))
     }
 
     /// Borrows the identifier.

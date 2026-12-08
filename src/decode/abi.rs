@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 use alloy_dyn_abi::{DynSolEvent, DynSolType, DynSolValue, Specifier as _};
 use alloy_json_abi::{Event, JsonAbi};
@@ -18,33 +19,39 @@ pub(crate) struct DecodedEvent {
     /// Identity of the event definition used: see [`Abi`].
     pub(crate) id: B256,
     /// ABI event name.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// The event's key in its [`Abi`]: its selector and topic count.
     pub(crate) key: EventKey,
     /// Canonical event signature.
-    pub(crate) signature: String,
+    pub(crate) signature: Arc<str>,
     /// Indexed arguments with their original positions and declared schemas.
     pub(crate) indexed: Vec<DecodedArg>,
     /// Non-indexed arguments with their original positions and declared schemas.
     pub(crate) body: Vec<DecodedArg>,
+    /// Whether downstream sinks subscribe to `Event::Decoded` for this event.
+    pub(crate) emit_decoded: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Argument {
-    name: String,
+    name: Arc<str>,
     position: usize,
-    schema: AbiType,
+    schema: Arc<AbiType>,
     ty: DynSolType,
 }
 
 #[derive(Debug, Clone)]
 struct PreparedEvent {
     id: B256,
-    name: String,
-    signature: String,
+    name: Arc<str>,
+    signature: Arc<str>,
     layout: DynSolEvent,
     indexed: Vec<Argument>,
     body: Vec<Argument>,
+    /// Whether any subscribed table or derivation requires ABI decoding this event.
+    need_decode: bool,
+    /// Whether any subscribed table requires emitting `Event::Decoded`.
+    emit_decoded: bool,
 }
 
 /// An event's lookup key: its selector and how many topics it occupies, `topic0`
@@ -145,7 +152,7 @@ impl Abi {
     pub(crate) fn keys(&self, signature: &str) -> Vec<EventKey> {
         self.events
             .iter()
-            .filter(|(_, event)| event.signature == signature)
+            .filter(|(_, event)| event.signature.as_ref() == signature)
             .map(|(key, _)| *key)
             .collect()
     }
@@ -154,7 +161,7 @@ impl Abi {
     pub(crate) fn events_named(&self, name: &str) -> Vec<EventKey> {
         self.events
             .iter()
-            .filter(|(_, event)| event.name == name)
+            .filter(|(_, event)| event.name.as_ref() == name)
             .map(|(key, _)| *key)
             .collect()
     }
@@ -162,9 +169,9 @@ impl Abi {
     /// Where `event`'s `address` input called `param` sits in a log.
     pub(crate) fn address_input(&self, event: EventKey, param: &str) -> Option<AddressSlot> {
         let event = self.events.get(&event)?;
-        let (found, indexed) = event
-            .inputs()
-            .find(|(argument, _)| argument.name == param && argument.ty == DynSolType::Address)?;
+        let (found, indexed) = event.inputs().find(|(argument, _)| {
+            argument.name.as_ref() == param && argument.ty == DynSolType::Address
+        })?;
         let before = |argument: &&Argument| argument.position < found.position;
         if indexed {
             let topic = 1 + event.indexed.iter().filter(before).count();
@@ -185,41 +192,67 @@ impl Abi {
         self.events.get(&key).map(|event| event.id)
     }
 
-    /// Decodes a raw log; unknown selectors are ordinary misses.
+    /// Marks each event with `(need_decode, emit_decoded)` based on downstream table
+    /// subscriptions so unsubscribed events skip ABI decoding entirely.
+    pub(crate) fn configure_subscription(
+        &mut self,
+        mut classify: impl FnMut(EventKey, B256) -> (bool, bool),
+    ) {
+        for (&key, event) in &mut self.events {
+            let (need_decode, emit_decoded) = classify(key, event.id);
+            event.need_decode = need_decode;
+            event.emit_decoded = emit_decoded;
+        }
+    }
+
+    /// Decodes a raw log; unknown or unsubscribed selectors are ordinary misses.
     ///
     /// # Errors
     /// Reports malformed topics, layout mismatches, and invalid decoded values.
     pub(crate) fn decode_log(&self, log: &Log) -> Result<Option<DecodedEvent>, DecodeError> {
-        let flattened = [log.topic0, log.topic1, log.topic2, log.topic3];
-        let mut topics = Vec::with_capacity(4);
-        let mut gap = false;
-        for topic in flattened {
-            match topic {
-                Some(topic) if !gap => topics.push(topic),
-                Some(_) => return Err(DecodeError::TopicGap),
-                None => gap = true,
-            }
-        }
-        let Some(selector) = topics.first() else {
+        let (topics, count) = log_topics(log)?;
+        if count == 0 {
             return Ok(None);
-        };
-        let key = (*selector, topics.len());
+        }
+        let key = (topics[0], count);
         let Some(event) = self.events.get(&key) else {
             return Ok(None);
         };
+        if !event.need_decode {
+            return Ok(None);
+        }
         let decoded = event
             .layout
-            .decode_log_parts(topics.iter().copied(), &log.data)
+            .decode_log_parts(topics[..count].iter().copied(), &log.data)
             .map_err(DecodeError::Log)?;
         Ok(Some(DecodedEvent {
             id: event.id,
-            name: event.name.clone(),
+            name: Arc::clone(&event.name),
             key,
-            signature: event.signature.clone(),
-            indexed: arguments(&event.indexed, &decoded.indexed, true)?,
-            body: arguments(&event.body, &decoded.body, false)?,
+            signature: Arc::clone(&event.signature),
+            indexed: arguments(&event.indexed, decoded.indexed, true)?,
+            body: arguments(&event.body, decoded.body, false)?,
+            emit_decoded: event.emit_decoded,
         }))
     }
+}
+
+/// Extracts `log`'s topics onto the stack without heap allocation, refusing gapped topics.
+fn log_topics(log: &Log) -> Result<([B256; 4], usize), DecodeError> {
+    let mut topics = [B256::ZERO; 4];
+    let mut count = 0_usize;
+    let mut gap = false;
+    for topic in [log.topic0, log.topic1, log.topic2, log.topic3] {
+        match topic {
+            Some(topic) if !gap => {
+                topics[count] = topic;
+                count += 1;
+            }
+            Some(_) => return Err(DecodeError::TopicGap),
+            None => gap = true,
+        }
+    }
+    Ok((topics, count))
 }
 
 /// Where an `address` argument sits in a log of its event, so it can be read without
@@ -253,12 +286,8 @@ impl AddressSlot {
 
 /// A log's lookup key, or `None` when it has no selector or a gap in its topics.
 pub(crate) fn event_key(log: &Log) -> Option<EventKey> {
-    let count = topic_count(log);
-    let present = [log.topic0, log.topic1, log.topic2, log.topic3]
-        .iter()
-        .filter(|topic| topic.is_some())
-        .count();
-    (present == count).then_some((log.topic0?, count))
+    let (topics, count) = log_topics(log).ok()?;
+    (count > 0).then_some((topics[0], count))
 }
 
 /// How many head words a body argument of type `ty` takes: one for a dynamic type, which
@@ -312,9 +341,9 @@ impl PreparedEvent {
         for (position, param) in event.inputs.iter().enumerate() {
             let ty = plain(param.resolve()?);
             let argument = Argument {
-                name: param.name.clone(),
+                name: Arc::from(param.name.as_str()),
                 position,
-                schema: abi_type(&param.ty, &param.components),
+                schema: Arc::new(abi_type(&param.ty, &param.components)),
                 ty,
             };
             if param.indexed {
@@ -338,11 +367,13 @@ impl PreparedEvent {
         .ok_or_else(|| alloy_dyn_abi::Error::custom("prepared event layout is invalid"))?;
         Ok(Self {
             id,
-            name: event.name.clone(),
-            signature: event.signature(),
+            name: Arc::from(event.name.as_str()),
+            signature: Arc::from(event.signature()),
             layout,
             indexed,
             body,
+            need_decode: true,
+            emit_decoded: true,
         })
     }
 
@@ -417,7 +448,7 @@ pub(crate) const fn topic_hashed(ty: &DynSolType) -> bool {
 
 fn arguments(
     params: &[Argument],
-    values: &[DynSolValue],
+    values: Vec<DynSolValue>,
     indexed: bool,
 ) -> Result<Vec<DecodedArg>, DecodeError> {
     if params.len() != values.len() {
@@ -431,24 +462,36 @@ fn arguments(
                 let DynSolValue::FixedBytes(value, 32) = value else {
                     return Err(DecodeError::Shape);
                 };
-                TypedValue::IndexedHash { value: *value }
+                TypedValue::IndexedHash { value }
             } else {
                 convert(&param.ty, value)?
             };
             Ok(DecodedArg {
-                name: param.name.clone(),
+                name: Arc::clone(&param.name),
                 position: param.position,
-                abi_type: param.schema.clone(),
+                abi_type: Arc::clone(&param.schema),
                 value,
             })
         })
         .collect()
 }
 
-fn convert(ty: &DynSolType, value: &DynSolValue) -> Result<TypedValue, DecodeError> {
+fn convert_string(value: Vec<u8>) -> TypedValue {
+    // `PostgreSQL` rejects NUL in `text` and `jsonb`.
+    let text = std::str::from_utf8(&value)
+        .ok()
+        .filter(|t| !t.contains('\0'))
+        .map(str::to_owned);
+    TypedValue::String {
+        value: Bytes::from(value),
+        text,
+    }
+}
+
+fn convert(ty: &DynSolType, value: DynSolValue) -> Result<TypedValue, DecodeError> {
     Ok(match (ty, value) {
         (DynSolType::Bool, DynSolValue::Uint(value, _)) => {
-            if *value > alloy_primitives::U256::from(1) {
+            if value > alloy_primitives::U256::from(1) {
                 return Err(DecodeError::Value {
                     kind: "boolean must be zero or one",
                 });
@@ -469,7 +512,7 @@ fn convert(ty: &DynSolType, value: &DynSolValue) -> Result<TypedValue, DecodeErr
         }
         (DynSolType::Function, DynSolValue::FixedBytes(word, _)) => TypedValue::Function {
             value: alloy_primitives::Function::from_slice(padded(
-                word,
+                &word,
                 24,
                 "function has nonzero padding",
             )?),
@@ -481,46 +524,39 @@ fn convert(ty: &DynSolType, value: &DynSolValue) -> Result<TypedValue, DecodeErr
                 });
             }
             TypedValue::Uint {
-                value: *value,
+                value,
                 bits: width(*bits)?,
             }
         }
         (DynSolType::Int(bits), DynSolValue::Int(value, _)) if valid_bits(*bits) => {
-            if *bits < 256 {
-                let shifted = value.asr(*bits - 1);
-                if shifted != alloy_primitives::I256::ZERO
-                    && shifted != alloy_primitives::I256::MINUS_ONE
-                {
-                    return Err(DecodeError::Value {
-                        kind: "signed integer exceeds declared width",
-                    });
-                }
+            if *bits < 256
+                && !matches!(
+                    value.asr(*bits - 1),
+                    alloy_primitives::I256::ZERO | alloy_primitives::I256::MINUS_ONE
+                )
+            {
+                return Err(DecodeError::Value {
+                    kind: "signed integer exceeds declared width",
+                });
             }
             TypedValue::Int {
-                value: *value,
+                value,
                 bits: width(*bits)?,
             }
         }
         (DynSolType::FixedBytes(size), DynSolValue::FixedBytes(word, _)) => {
             TypedValue::FixedBytes {
-                value: Bytes::copy_from_slice(padded(word, *size, "bytesN has nonzero padding")?),
+                value: Bytes::copy_from_slice(padded(&word, *size, "bytesN has nonzero padding")?),
                 size: width(*size)?,
             }
         }
         (DynSolType::Bytes, DynSolValue::Bytes(value)) => TypedValue::Bytes {
-            value: Bytes::copy_from_slice(value),
+            value: Bytes::from(value),
         },
-        (DynSolType::String, DynSolValue::Bytes(value)) => TypedValue::String {
-            value: Bytes::copy_from_slice(value),
-            // `PostgreSQL` rejects NUL in `text` and `jsonb`.
-            text: std::str::from_utf8(value)
-                .ok()
-                .filter(|text| !text.contains('\0'))
-                .map(str::to_owned),
-        },
+        (DynSolType::String, DynSolValue::Bytes(value)) => convert_string(value),
         (DynSolType::Array(inner), DynSolValue::Array(values)) => TypedValue::Array {
             value: values
-                .iter()
+                .into_iter()
                 .map(|element| convert(inner, element))
                 .collect::<Result<_, _>>()?,
         },
@@ -529,7 +565,7 @@ fn convert(ty: &DynSolType, value: &DynSolValue) -> Result<TypedValue, DecodeErr
         {
             TypedValue::FixedArray {
                 value: values
-                    .iter()
+                    .into_iter()
                     .map(|element| convert(inner, element))
                     .collect::<Result<_, _>>()?,
                 size: *size,

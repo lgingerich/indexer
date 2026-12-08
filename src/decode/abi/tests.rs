@@ -210,7 +210,7 @@ fn integer_widths_and_scalar_constraints_are_checked() {
             Err("address exceeds 160 bits"),
         ),
     ] {
-        let converted = convert(&ty, &value).map_err(|error| match error {
+        let converted = convert(&ty, value).map_err(|error| match error {
             DecodeError::Value { kind } => kind,
             other => panic!("{case}: {other:?}"),
         });
@@ -230,14 +230,14 @@ fn short_bytes_and_functions_with_dirty_padding_are_refused() {
         (DynSolType::FixedBytes(4), "bytesN has nonzero padding"),
         (DynSolType::Function, "function has nonzero padding"),
     ] {
-        assert!(convert(&ty, &clean).is_ok(), "{kind}");
+        assert!(convert(&ty, clean.clone()).is_ok(), "{kind}");
         assert!(
-            matches!(convert(&ty, &dirty), Err(DecodeError::Value { kind: found }) if found == kind),
+            matches!(convert(&ty, dirty.clone()), Err(DecodeError::Value { kind: found }) if found == kind),
             "{kind}"
         );
     }
     assert!(
-        convert(&DynSolType::FixedBytes(32), &dirty).is_ok(),
+        convert(&DynSolType::FixedBytes(32), dirty).is_ok(),
         "bytes32 has no padding"
     );
 }
@@ -366,8 +366,8 @@ fn a_shared_selector_decodes_by_topic_count() {
     };
     let fungible = abi.decode_log(&fungible).expect("decode").expect("erc20");
     let token = abi.decode_log(&token).expect("decode").expect("erc721");
-    assert_eq!(fungible.body[0].name, "value");
-    assert_eq!(token.indexed[2].name, "tokenId");
+    assert_eq!(fungible.body[0].name.as_ref(), "value");
+    assert_eq!(token.indexed[2].name.as_ref(), "tokenId");
     assert_ne!(fungible.id, token.id);
 }
 
@@ -415,7 +415,7 @@ fn an_event_id_ignores_the_rest_of_the_file() {
     let id = |abi: &Abi| {
         abi.events
             .values()
-            .find(|e| e.name == "Transfer")
+            .find(|e| e.name.as_ref() == "Transfer")
             .expect("transfer")
             .id
     };
@@ -439,12 +439,16 @@ fn actual_swap_fixture_decodes() {
         panic!("log");
     };
     let decoded = abi.decode_log(&log).expect("decode").expect("match");
-    assert_eq!(decoded.name, "Swap");
-    let names =
-        |args: &[DecodedArg]| -> Vec<String> { args.iter().map(|arg| arg.name.clone()).collect() };
-    assert_eq!(names(&decoded.indexed), ["sender", "recipient"]);
+    assert_eq!(decoded.name.as_ref(), "Swap");
+    let indexed_names: Vec<&str> = decoded
+        .indexed
+        .iter()
+        .map(|arg| arg.name.as_ref())
+        .collect();
+    let body_names: Vec<&str> = decoded.body.iter().map(|arg| arg.name.as_ref()).collect();
+    assert_eq!(indexed_names, ["sender", "recipient"]);
     assert_eq!(
-        names(&decoded.body),
+        body_names,
         ["amount0", "amount1", "sqrtPriceX96", "liquidity", "tick"]
     );
     assert!(matches!(

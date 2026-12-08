@@ -354,12 +354,19 @@ impl<K: EnvelopeSink> EnvelopeSink for Router<K> {
         let Some(last) = self.sinks.iter().rposition(|(_, written)| takes(written)) else {
             return Ok(());
         };
-        for (sink, written) in &mut self.sinks[..last] {
+        let first = self.sinks[..last]
+            .iter()
+            .position(|(_, written)| takes(written));
+        let Some(first) = first else {
+            return self.sinks[last].0.publish(envelope).await;
+        };
+        let shared = Arc::new(envelope);
+        for (sink, written) in &mut self.sinks[first..last] {
             if takes(written) {
-                sink.publish(envelope.clone()).await?;
+                sink.publish_shared(Arc::clone(&shared)).await?;
             }
         }
-        self.sinks[last].0.publish(envelope).await
+        self.sinks[last].0.publish_shared(shared).await
     }
 
     /// Flushes every sink at once, so one whose channel is full — a store behind on its

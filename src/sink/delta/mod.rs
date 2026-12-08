@@ -103,6 +103,7 @@ use crate::window::UndoWindow;
 use crate::wire::envelope::{BlockMeta, Envelope};
 
 use self::expr::{at_or_above, of_blocks};
+pub(crate) use self::handoff::RecordedHandoffs;
 pub use self::handoff::{HandoffQueue, HandoffWatch, recorded};
 use self::lake::Lake;
 pub use self::lock::{LockError, RunLock};
@@ -250,7 +251,7 @@ impl DeltaSink {
     }
 
     /// Appends `rows` to the table at `position`, when there are any, and waits for it.
-    async fn append_some(&mut self, position: usize, rows: &[&Row]) -> Result<(), StoreError> {
+    async fn append_some(&mut self, position: usize, rows: &[Row]) -> Result<(), StoreError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -432,7 +433,7 @@ impl DeltaSink {
             from: accepted.iter().filter_map(Row::block_number).min(),
             tables: appends.len(),
         };
-        let ledger = self.ledger_batch(&accepted.iter().collect::<Vec<_>>())?;
+        let ledger = self.ledger_batch(&accepted)?;
         // What the ledger's window needs of the accepted blocks, once their rows are gone.
         let accepted = accepted
             .iter()
@@ -472,8 +473,7 @@ impl DeltaSink {
             self.settle_ledger().await?;
             self.begin(Step::RecordRetractions)?;
             let position = self.position(Table::Reorg);
-            self.append_some(position, &reorgs.iter().collect::<Vec<_>>())
-                .await?;
+            self.append_some(position, &reorgs).await?;
             drop(reorgs);
             if let Some((floor, hashes)) = &orphans {
                 self.retract(*floor, hashes).await?;
@@ -514,7 +514,7 @@ impl DeltaSink {
 
     /// `accepted` as the ledger's Arrow batch, for the
     /// [`AppendLedger`](Step::AppendLedger) step; `None` when the commit accepts no block.
-    fn ledger_batch(&self, accepted: &[&Row]) -> Result<Option<RecordBatch>, StoreError> {
+    fn ledger_batch(&self, accepted: &[Row]) -> Result<Option<RecordBatch>, StoreError> {
         if accepted.is_empty() {
             return Ok(None);
         }
@@ -731,6 +731,17 @@ impl EnvelopeSink for DeltaSink {
         std::future::ready(pushed)
     }
 
+    fn publish_shared(
+        &mut self,
+        envelope: Arc<Envelope>,
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        let pushed = match self.refuse_if_failed() {
+            Ok(()) => self.batch.push(&envelope),
+            Err(error) => Err(error.into()),
+        };
+        std::future::ready(pushed)
+    }
+
     /// Commits the batch. The drain decides how many blocks it holds; a block still
     /// buffered when the process stops is fetched again from the ledger's tip.
     ///
@@ -867,6 +878,22 @@ async fn record_batches(
     let mut builds = JoinSet::new();
     for (position, rows) in appends {
         let lake = &lakes[position];
+        if rows.len() <= ROWS_PER_BATCH {
+            if rows.is_empty() {
+                continue;
+            }
+            let (arrow, def, width) = (
+                Arc::clone(&lake.arrow),
+                Arc::clone(&lake.def),
+                placement.width(lake.width),
+            );
+            builds.spawn(async move {
+                let built = arrow::record_batch(&arrow, &def, width, &rows)
+                    .map_err(StoreError::engine(Operation::Append, Some(&def.name)));
+                ((position, 0_usize), built)
+            });
+            continue;
+        }
         let mut rows = rows.into_iter();
         for chunk in 0_usize.. {
             let part: Vec<Row> = rows.by_ref().take(ROWS_PER_BATCH).collect();
@@ -879,9 +906,8 @@ async fn record_batches(
                 placement.width(lake.width),
             );
             builds.spawn(async move {
-                let built =
-                    arrow::record_batch(&arrow, &def, width, &part.iter().collect::<Vec<_>>())
-                        .map_err(StoreError::engine(Operation::Append, Some(&def.name)));
+                let built = arrow::record_batch(&arrow, &def, width, &part)
+                    .map_err(StoreError::engine(Operation::Append, Some(&def.name)));
                 ((position, chunk), built)
             });
         }
@@ -891,6 +917,47 @@ async fn record_batches(
         return Err(error);
     }
     let mut batches: Vec<(usize, Vec<RecordBatch>)> = Vec::with_capacity(tables);
+    for ((position, _), batch) in built {
+        match batches.last_mut() {
+            Some((last, table)) if *last == position => table.push(batch),
+            _ => batches.push((position, vec![batch])),
+        }
+    }
+    Ok(batches)
+}
+
+/// Builds Arrow batches from shared `Arc<Vec<Row>>` slices without deep-cloning every
+/// `Row`, used by backfill commits that must retain rows only in case a Delta conflict
+/// triggers a retry.
+async fn record_batches_shared(
+    lakes: &[Lake],
+    appends: &[(usize, Arc<Vec<Row>>)],
+    placement: Placement,
+) -> Result<Vec<(usize, Vec<RecordBatch>)>, StoreError> {
+    let mut builds = JoinSet::new();
+    for (position, rows) in appends {
+        let position = *position;
+        let lake = &lakes[position];
+        for (chunk, start) in (0..rows.len()).step_by(ROWS_PER_BATCH).enumerate() {
+            let end = (start + ROWS_PER_BATCH).min(rows.len());
+            let (arrow, def, width, rows) = (
+                Arc::clone(&lake.arrow),
+                Arc::clone(&lake.def),
+                placement.width(lake.width),
+                Arc::clone(rows),
+            );
+            builds.spawn(async move {
+                let built = arrow::record_batch(&arrow, &def, width, &rows[start..end])
+                    .map_err(StoreError::engine(Operation::Append, Some(&def.name)));
+                ((position, chunk), built)
+            });
+        }
+    }
+    let (built, failure) = join_every(builds).await;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut batches: Vec<(usize, Vec<RecordBatch>)> = Vec::with_capacity(appends.len());
     for ((position, _), batch) in built {
         match batches.last_mut() {
             Some((last, table)) if *last == position => table.push(batch),

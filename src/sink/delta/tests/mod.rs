@@ -234,7 +234,7 @@ async fn append_only(sink: &mut DeltaSink, envelope: &Envelope) {
         .row(&ChainId::new(CHAIN), &envelope.event)
         .expect("a row");
     let position = sink.positions[&row.table().id];
-    sink.append_some(position, &[&row]).await.expect("appended");
+    sink.append_some(position, &[row]).await.expect("appended");
 }
 
 /// Deletes the block `hash`'s rows straight from `table`, as a retraction that stopped

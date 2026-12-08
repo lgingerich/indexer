@@ -2,11 +2,12 @@
 
 use alloy_json_rpc::RpcError;
 use alloy_network::any::{AnyRpcBlock, AnyTransactionReceipt};
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bloom};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::Filter;
 use alloy_rpc_types_eth::Log as RpcLog;
 use alloy_transport::TransportError;
+use futures_util::StreamExt as _;
 use serde::Deserialize;
 
 use super::plan::FetchPlan;
@@ -42,6 +43,40 @@ impl From<RpcBlockMeta> for BlockMeta {
             timestamp: block.timestamp,
         }
     }
+}
+
+/// The five header fields a logs-only range fetch needs: identity, parent linkage,
+/// timestamp, and `logsBloom`. Every other header field and the `transactions` hash list
+/// are skipped during deserialization.
+#[derive(Debug, Deserialize)]
+struct RpcHeaderBloom {
+    #[serde(with = "alloy_serde::quantity")]
+    number: u64,
+    hash: B256,
+    #[serde(rename = "parentHash")]
+    parent_hash: B256,
+    #[serde(with = "alloy_serde::quantity")]
+    timestamp: u64,
+    #[serde(rename = "logsBloom")]
+    logs_bloom: Bloom,
+}
+
+impl From<&RpcHeaderBloom> for BlockMeta {
+    fn from(header: &RpcHeaderBloom) -> Self {
+        Self {
+            height: header.number,
+            hash: header.hash,
+            parent_hash: header.parent_hash,
+            timestamp: header.timestamp,
+        }
+    }
+}
+
+/// A header fetched by [`EvmSource::fetch_range`]: full block when the `blocks` row is
+/// selected, or only the five identity + bloom fields when logs alone are needed.
+enum RangeHeader {
+    Full(Box<AnyRpcBlock>),
+    Bloom(Box<RpcHeaderBloom>),
 }
 
 pub(super) fn invalid_json(context: &'static str, source: serde_json::Error) -> SourceError {
@@ -83,14 +118,25 @@ pub(super) fn transport(context: &'static str, source: TransportError) -> Source
 /// since a node that misorders them is not one to trust with the rest of the answer.
 fn split_range(
     from: u64,
-    headers: &[AnyRpcBlock],
+    headers: Vec<RangeHeader>,
     logs: Option<&[RpcLog]>,
     plan: FetchPlan,
 ) -> Result<Vec<FetchedBlock>, SourceError> {
     let mut rest = logs;
-    let mut blocks = Vec::with_capacity(headers.len());
+    let count_headers = headers.len();
+    let mut blocks = Vec::with_capacity(count_headers);
     for (height, header) in (from..).zip(headers) {
-        let meta = BlockMeta::from(header);
+        let (meta, block, bloom) = match header {
+            RangeHeader::Full(block) => {
+                let meta = BlockMeta::from(&*block);
+                let bloom = block.0.inner.header.inner.logs_bloom;
+                (meta, Some(*block), Some(bloom))
+            }
+            RangeHeader::Bloom(header) => {
+                let meta = BlockMeta::from(&*header);
+                (meta, None, Some(header.logs_bloom))
+            }
+        };
         check_height(BLOCK, height, meta.height)?;
         // In order, this height's logs are the next run carrying its number.
         let own = match rest {
@@ -108,10 +154,10 @@ fn split_range(
         };
         blocks.push(FetchedBlock {
             meta,
-            events: project(meta, Some(header), None, own, plan)?,
+            events: project(meta, block, bloom.as_ref(), None, own, plan)?,
         });
     }
-    let last = (from + headers.len() as u64).saturating_sub(1);
+    let last = (from + count_headers as u64).saturating_sub(1);
     check_no_leftovers(LOGS, from, last, rest.is_some_and(|rest| !rest.is_empty()))?;
     Ok(blocks)
 }
@@ -129,28 +175,38 @@ impl<C> EvmSource<C> {
         let hashes: Vec<B256> = block.0.inner.transactions.hashes().collect();
 
         let mut receipts = Vec::with_capacity(hashes.len());
-        for chunk in hashes.chunks(BATCH_LIMIT) {
-            let mut batch = alloy_rpc_client::BatchRequest::new(self.provider.client());
-            let mut calls = Vec::with_capacity(chunk.len());
-            for hash in chunk {
-                calls.push(
-                    batch
-                        .add_call::<_, Option<AnyTransactionReceipt>>(RECEIPT, &(*hash,))
-                        .map_err(|source| transport(RECEIPT, source))?,
-                );
-            }
-            batch
-                .send()
-                .await
-                .map_err(|source| transport(RECEIPT, source))?;
-            // Alloy correlates IDs; awaiting in request order preserves block order.
-            for call in calls {
-                receipts.push(
-                    call.await
-                        .map_err(|source| block_read(RECEIPT, source))?
-                        .ok_or_else(|| inconsistent(RECEIPT, NOT_SERVED))?,
-                );
-            }
+        let hashes = &hashes;
+        let mut chunks = futures_util::stream::iter((0..hashes.len()).step_by(BATCH_LIMIT))
+            .map(|start| async move {
+                let end = (start + BATCH_LIMIT).min(hashes.len());
+                let chunk = &hashes[start..end];
+                let mut batch = alloy_rpc_client::BatchRequest::new(self.provider.client());
+                let mut calls = Vec::with_capacity(chunk.len());
+                for hash in chunk {
+                    calls.push(
+                        batch
+                            .add_call::<_, Option<AnyTransactionReceipt>>(RECEIPT, &(*hash,))
+                            .map_err(|source| transport(RECEIPT, source))?,
+                    );
+                }
+                batch
+                    .send()
+                    .await
+                    .map_err(|source| transport(RECEIPT, source))?;
+                let mut out = Vec::with_capacity(calls.len());
+                // Alloy correlates IDs; awaiting in request order preserves block order.
+                for call in calls {
+                    out.push(
+                        call.await
+                            .map_err(|source| block_read(RECEIPT, source))?
+                            .ok_or_else(|| inconsistent(RECEIPT, NOT_SERVED))?,
+                    );
+                }
+                Ok::<_, SourceError>(out)
+            })
+            .buffered(self.concurrency.get());
+        while let Some(chunk) = futures_util::StreamExt::next(&mut chunks).await {
+            receipts.extend(chunk?);
         }
         Ok(receipts)
     }
@@ -166,6 +222,19 @@ impl<C> EvmSource<C> {
         height: u64,
     ) -> Result<(AnyRpcBlock, Option<Vec<AnyTransactionReceipt>>), SourceError> {
         let tag = alloy_rpc_types_eth::BlockNumberOrTag::Number(height);
+        if self
+            .block_receipts_unsupported
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let block: AnyRpcBlock = self
+                .provider
+                .client()
+                .request::<_, Option<AnyRpcBlock>>(BLOCK, (tag, true))
+                .await
+                .map_err(|source| block_read(BLOCK, source))?
+                .ok_or_else(|| inconsistent(BLOCK, NOT_SERVED))?;
+            return Ok((block, None));
+        }
         // In alloy 2.5.0 Provider::client() returns RpcClientInner; new_batch() is
         // only on RpcClient. This is its identical BatchRequest constructor.
         let mut batch = alloy_rpc_client::BatchRequest::new(self.provider.client());
@@ -185,7 +254,11 @@ impl<C> EvmSource<C> {
             .ok_or_else(|| inconsistent(BLOCK, NOT_SERVED))?;
         let receipts = match receipts.await {
             Ok(receipts) => receipts,
-            Err(RpcError::ErrorResp(error)) if error.code == METHOD_NOT_FOUND => None,
+            Err(RpcError::ErrorResp(error)) if error.code == METHOD_NOT_FOUND => {
+                self.block_receipts_unsupported
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
             Err(source) => return Err(block_read(RECEIPTS, source)),
         };
         Ok((block, receipts))
@@ -212,13 +285,25 @@ impl<C> EvmSource<C> {
         to: u64,
     ) -> Result<Vec<FetchedBlock>, SourceError> {
         let mut batch = alloy_rpc_client::BatchRequest::new(self.provider.client());
-        let headers = (from..=to)
-            .map(|height| {
-                let tag = alloy_rpc_types_eth::BlockNumberOrTag::Number(height);
-                batch.add_call::<_, Option<AnyRpcBlock>>(BLOCK, &(tag, false))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| transport(BLOCK, source))?;
+        let (full_headers, bloom_headers) = if self.plan.block_row() {
+            let calls = (from..=to)
+                .map(|height| {
+                    let tag = alloy_rpc_types_eth::BlockNumberOrTag::Number(height);
+                    batch.add_call::<_, Option<AnyRpcBlock>>(BLOCK, &(tag, false))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| transport(BLOCK, source))?;
+            (Some(calls), None)
+        } else {
+            let calls = (from..=to)
+                .map(|height| {
+                    let tag = alloy_rpc_types_eth::BlockNumberOrTag::Number(height);
+                    batch.add_call::<_, Option<RpcHeaderBloom>>(BLOCK, &(tag, false))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| transport(BLOCK, source))?;
+            (None, Some(calls))
+        };
         let logs = (self.plan.logs() == LogSource::GetLogs)
             .then(|| {
                 let filter = Filter::new().from_block(from).to_block(to);
@@ -230,20 +315,36 @@ impl<C> EvmSource<C> {
             .send()
             .await
             .map_err(|source| transport("rpc batch", source))?;
-        let mut blocks = Vec::with_capacity(headers.len());
-        for header in headers {
-            blocks.push(
-                header
-                    .await
-                    .map_err(|source| block_read(BLOCK, source))?
-                    .ok_or_else(|| inconsistent(BLOCK, NOT_SERVED))?,
-            );
-        }
+        let blocks = if let Some(headers) = full_headers {
+            let mut out = Vec::with_capacity(headers.len());
+            for header in headers {
+                out.push(RangeHeader::Full(Box::new(
+                    header
+                        .await
+                        .map_err(|source| block_read(BLOCK, source))?
+                        .ok_or_else(|| inconsistent(BLOCK, NOT_SERVED))?,
+                )));
+            }
+            out
+        } else if let Some(headers) = bloom_headers {
+            let mut out = Vec::with_capacity(headers.len());
+            for header in headers {
+                out.push(RangeHeader::Bloom(Box::new(
+                    header
+                        .await
+                        .map_err(|source| block_read(BLOCK, source))?
+                        .ok_or_else(|| inconsistent(BLOCK, NOT_SERVED))?,
+                )));
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let logs = match logs {
             Some(logs) => Some(logs.await.map_err(|source| block_read(LOGS, source))?),
             None => None,
         };
-        split_range(from, &blocks, logs.as_deref(), self.plan)
+        split_range(from, blocks, logs.as_deref(), self.plan)
     }
 }
 

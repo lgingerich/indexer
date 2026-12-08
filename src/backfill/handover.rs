@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use alloy_primitives::{Address, B256};
+use futures_util::stream::StreamExt as _;
 use tracing::{info, warn};
 
 use super::write::Database;
@@ -25,6 +26,7 @@ use crate::wire::envelope::ChainId;
 /// then the logs of any child that creates others in turn, until a pass finds no new
 /// factory. Returns them in creation order.
 pub(super) async fn discover(
+    chain: &ChainId,
     decoder: &mut Decoder,
     reader: &LogReader,
     hypersync: Option<&HyperSyncEndpoint>,
@@ -36,7 +38,7 @@ pub(super) async fn discover(
     if *blocks.start() < first && !blocks.is_empty() {
         let through = first.saturating_sub(1).min(*blocks.end());
         if let Some(hypersync) = hypersync {
-            before_lake(decoder, hypersync, through, &mut found).await?;
+            before_lake(chain, decoder, hypersync, through, &mut found).await?;
         } else {
             warn!(
                 first,
@@ -51,9 +53,14 @@ pub(super) async fn discover(
         if parents.is_empty() || blocks.is_empty() {
             break;
         }
-        for range in reader.reads(*blocks.start(), *blocks.end()) {
-            let logs = reader.read(range, &parents, streams).await?;
-            tokio::task::block_in_place(|| admit(decoder, &logs, &mut found))?;
+        let ranges = reader.reads(*blocks.start(), *blocks.end());
+        let mut reads = futures_util::stream::iter(ranges)
+            .map(|range| tokio::spawn(reader.read(range, &parents, streams)))
+            .buffered(super::READ_AHEAD);
+        while let Some(joined) = reads.next().await {
+            let logs =
+                joined.unwrap_or_else(|join| std::panic::resume_unwind(join.into_panic()))?;
+            tokio::task::block_in_place(|| admit(chain, decoder, &logs, &mut found))?;
         }
         info!(
             factories = parents.len(),
@@ -70,6 +77,7 @@ pub(super) async fn discover(
 /// Adds to `decoder` and `found` the contracts its factories created through block
 /// `through`, below the lake, from their logs over `hypersync`.
 async fn before_lake(
+    chain: &ChainId,
     decoder: &mut Decoder,
     hypersync: &HyperSyncEndpoint,
     through: u64,
@@ -83,7 +91,7 @@ async fn before_lake(
             return Ok(());
         }
         let logs = search.logs(&parents, &[], through).await?;
-        tokio::task::block_in_place(|| admit(decoder, &logs, found))?;
+        tokio::task::block_in_place(|| admit(chain, decoder, &logs, found))?;
         info!(
             factories = parents.len(),
             found = found.len(),
@@ -140,19 +148,15 @@ fn unread(decoder: &Decoder, read: &mut HashSet<Address>) -> Vec<Address> {
 
 /// Decodes `logs`, adding each contract they create to `decoder` and `found`.
 fn admit(
+    chain: &ChainId,
     decoder: &mut Decoder,
     logs: &[Log],
     found: &mut Vec<Contract>,
 ) -> Result<(), BackfillError> {
     for log in logs {
-        let Some((record, claims)) = decoder.decode(log) else {
+        let Some((_, claims)) = decoder.decode_checked(chain, log, false)? else {
             continue;
         };
-        if let Err(error) = record
-            && error.is_invariant()
-        {
-            return Err(BackfillError::from(error));
-        }
         found.extend(claims.contracts().cloned());
         decoder.admit(claims);
     }
@@ -241,9 +245,14 @@ pub(super) async fn handover(
     let queued = queue.append(schema, chain, &handed).await?;
     info!(%chain, handed = handed.len(), queued, "contracts handed to the running indexer");
     let started = tokio::time::Instant::now();
+    let mut watcher = crate::sink::delta::RecordedHandoffs::new(
+        &lake.uri,
+        &lake.storage,
+        schema,
+        chain.as_str(),
+    )?;
     loop {
-        let recorded =
-            crate::sink::delta::recorded(&lake.uri, &lake.storage, schema, chain.as_str()).await?;
+        let recorded = watcher.poll().await?;
         let mut first: HashMap<Address, u64> = HashMap::new();
         for handoff in recorded {
             first

@@ -229,6 +229,10 @@ pub struct TableDef {
     pub block_hash: Option<Cow<'static, str>>,
     /// The column holding that block's number, which bounds a reorg's delete from below.
     pub block_number: Option<Cow<'static, str>>,
+    /// Cached column index of `block_hash` for O(1) lookup.
+    block_hash_col: Option<usize>,
+    /// Cached column index of `block_number` for O(1) lookup.
+    block_number_col: Option<usize>,
 }
 
 /// The primary key every table shares, in key order.
@@ -263,6 +267,8 @@ impl TableDef {
                 indexes: Vec::new(),
                 block_hash: None,
                 block_number: None,
+                block_hash_col: None,
+                block_number_col: None,
             },
         }
     }
@@ -432,7 +438,7 @@ impl TableBuilder {
                 .columns
                 .push(Column::new(name, ColumnType::Text, false));
         }
-        let def = self.def;
+        let mut def = self.def;
         for (position, column) in def.columns.iter().enumerate() {
             if def.position(&column.name) != Some(position) {
                 return Err(TableError::DuplicateColumn {
@@ -444,19 +450,29 @@ impl TableBuilder {
         for name in def.indexes.iter().flat_map(|index| &index.columns) {
             def.require(name)?;
         }
-        for (name, kind, expected) in [
-            (&def.block_hash, ColumnType::Text, "text"),
-            (&def.block_number, ColumnType::Uint, "unsigned integer"),
-        ] {
-            let Some(name) = name else { continue };
-            let column = &def.columns[def.require(name)?];
-            if column.kind != kind || column.nullable {
+        if let Some(name) = def.block_hash.as_deref() {
+            let index = def.require(name)?;
+            let column = &def.columns[index];
+            if column.kind != ColumnType::Text || column.nullable {
                 return Err(TableError::BlockColumn {
                     table: def.name.clone(),
-                    column: name.to_string(),
-                    expected,
+                    column: name.to_owned(),
+                    expected: "text",
                 });
             }
+            def.block_hash_col = Some(index);
+        }
+        if let Some(name) = def.block_number.as_deref() {
+            let index = def.require(name)?;
+            let column = &def.columns[index];
+            if column.kind != ColumnType::Uint || column.nullable {
+                return Err(TableError::BlockColumn {
+                    table: def.name.clone(),
+                    column: name.to_owned(),
+                    expected: "unsigned integer",
+                });
+            }
+            def.block_number_col = Some(index);
         }
         Ok(def)
     }
@@ -466,10 +482,8 @@ impl TableBuilder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     table: Arc<TableDef>,
-    /// Every column's value, the primary key included.
+    /// Every column's value, ending with `chain` and `dedupe_key` (`PRIMARY_KEY`).
     values: Vec<Value>,
-    chain: String,
-    dedupe_key: String,
 }
 
 impl Row {
@@ -493,15 +507,10 @@ impl Row {
                 found: values.len(),
             });
         }
-        values.extend([
-            Value::Text(chain.to_owned()),
-            Value::Text(dedupe_key.clone()),
-        ]);
+        values.extend([Value::Text(chain.to_owned()), Value::Text(dedupe_key)]);
         Ok(Self {
             table: Arc::clone(table),
             values,
-            chain: chain.to_owned(),
-            dedupe_key,
         })
     }
 
@@ -536,27 +545,41 @@ impl Row {
     /// The row's identity: the key a store deduplicates and upserts on.
     #[must_use]
     pub fn dedupe_key(&self) -> &str {
-        &self.dedupe_key
+        match self.values.last() {
+            Some(Value::Text(key)) => key,
+            _ => "",
+        }
     }
 
     /// The chain this row came from.
     #[must_use]
     pub fn chain(&self) -> &str {
-        &self.chain
+        match self
+            .values
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.values.get(i))
+        {
+            Some(Value::Text(chain)) => chain,
+            _ => "",
+        }
     }
 
     /// The hash of the block this row belongs to; `None` for a table whose rows belong to
     /// no block. The builder holds that column to required text.
     #[must_use]
     pub fn block_hash(&self) -> Option<&str> {
-        self.text(self.table.block_hash.as_deref()?)
+        match self.values.get(self.table.block_hash_col?)? {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// The height of the block this row belongs to; `None` for a table whose rows belong
     /// to no block. The builder holds that column to a required unsigned integer.
     #[must_use]
     pub fn block_number(&self) -> Option<u64> {
-        match self.value(self.table.block_number.as_deref()?)? {
+        match self.values.get(self.table.block_number_col?)? {
             Value::Uint(height) => Some(*height),
             _ => None,
         }
@@ -578,9 +601,11 @@ pub struct Schema {
     tables: Vec<Arc<TableDef>>,
     /// The ids of `tables`.
     written: HashSet<TableId>,
-    /// Every event's table, written or not, by the record's protocol, contract, and event
-    /// definition.
-    events: HashMap<(String, String, B256), Arc<TableDef>>,
+    /// Every event's table, written or not, indexed by `event_id` so lookups borrow
+    /// `protocol` and `contract` with zero heap allocations.
+    events: HashMap<B256, Vec<((String, String), Arc<TableDef>)>>,
+    /// Total number of event tables added (for unique `TableId::Event` assignment).
+    event_count: usize,
     /// Every derived table, written or not, by name.
     derived: HashMap<String, Arc<TableDef>>,
 }
@@ -601,6 +626,7 @@ impl Schema {
             written: Table::ALL.iter().map(|&table| table.into()).collect(),
             datasets: Arc::new(datasets),
             events: HashMap::new(),
+            event_count: 0,
             derived: HashMap::new(),
         })
     }
@@ -622,6 +648,7 @@ impl Schema {
             written: tables.iter().map(|def| def.id).collect(),
             tables,
             events: self.events.clone(),
+            event_count: self.event_count,
             derived: self.derived.clone(),
         }
     }
@@ -638,15 +665,79 @@ impl Schema {
         self.written.contains(&id)
     }
 
+    /// The table for `(protocol, contract, event_id)`, without requiring a `Decoded`.
+    #[must_use]
+    pub(crate) fn event_table_by_parts(
+        &self,
+        protocol: &str,
+        contract: &str,
+        event_id: B256,
+    ) -> Option<&Arc<TableDef>> {
+        self.events
+            .get(&event_id)?
+            .iter()
+            .find_map(|((p, c), def)| {
+                (p.as_str() == protocol && c.as_str() == contract).then_some(def)
+            })
+    }
+
     /// The table a decoded record's event has, written or not; `None` when no table
     /// holds its event, which a record decoded against the same catalog never is.
     #[must_use]
     pub fn event_table(&self, decoded: &Decoded) -> Option<&Arc<TableDef>> {
-        self.events.get(&(
-            decoded.protocol.clone(),
-            decoded.contract.clone(),
-            decoded.event_id,
-        ))
+        self.event_table_by_parts(&decoded.protocol, &decoded.contract, decoded.event_id)
+    }
+
+    /// Renders `event` into its table row(s) — including both the typed event table and
+    /// `decoded_logs` for `Event::Decoded` — passing each row to `push`. When
+    /// `filter_written` is `true`, only tables this schema writes are rendered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableError::UnknownEvent`] / [`TableError::UnknownTable`] or a row-build
+    /// error when the event does not fit its table.
+    #[cfg(any(feature = "delta", feature = "duckdb", feature = "postgres"))]
+    pub(crate) fn push_rows(
+        &self,
+        chain: &ChainId,
+        event: &Event,
+        filter_written: bool,
+        mut push: impl FnMut(Row),
+    ) -> Result<(), TableError> {
+        match event {
+            Event::Decoded(decoded) => {
+                let event_table =
+                    self.event_table(decoded)
+                        .ok_or_else(|| TableError::UnknownEvent {
+                            protocol: decoded.protocol.to_string(),
+                            contract: decoded.contract.to_string(),
+                            event: decoded.name.to_string(),
+                        })?;
+                if !filter_written || self.writes(event_table.id) {
+                    push(Self::event_row_for(event_table, chain, decoded)?);
+                }
+                if !filter_written || self.writes(Table::Decoded.into()) {
+                    push(self.row(chain, event)?);
+                }
+            }
+            Event::Derived(derived) => {
+                let table =
+                    self.derived_table(&derived.table)
+                        .ok_or_else(|| TableError::UnknownTable {
+                            table: derived.table.to_string(),
+                        })?;
+                if !filter_written || self.writes(table.id) {
+                    push(Self::derived_row_for(table, chain, derived)?);
+                }
+            }
+            other => {
+                let (table, _) = self.tables_for(other)?;
+                if !filter_written || self.writes(table) {
+                    push(self.row(chain, other)?);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The tables `event`'s rows go to, written or not: its own table, and for a decoded
@@ -666,9 +757,9 @@ impl Schema {
                 let table = self
                     .event_table(decoded)
                     .ok_or_else(|| TableError::UnknownEvent {
-                        protocol: decoded.protocol.clone(),
-                        contract: decoded.contract.clone(),
-                        event: decoded.name.clone(),
+                        protocol: decoded.protocol.to_string(),
+                        contract: decoded.contract.to_string(),
+                        event: decoded.name.to_string(),
                     })?;
                 (Table::Decoded.into(), Some(table.id))
             }
@@ -676,7 +767,7 @@ impl Schema {
                 let table =
                     self.derived_table(&derived.table)
                         .ok_or_else(|| TableError::UnknownTable {
-                            table: derived.table.clone(),
+                            table: derived.table.to_string(),
                         })?;
                 (table.id, None)
             }
@@ -699,11 +790,15 @@ impl Schema {
         let mut events: Vec<SessionEvent> = self
             .events
             .iter()
-            .map(|((protocol, contract, event_id), def)| SessionEvent {
-                protocol: protocol.clone(),
-                contract: contract.clone(),
-                event_id: *event_id,
-                table: def.name.clone(),
+            .flat_map(|(event_id, entries)| {
+                entries
+                    .iter()
+                    .map(|((protocol, contract), def)| SessionEvent {
+                        protocol: protocol.clone(),
+                        contract: contract.clone(),
+                        event_id: *event_id,
+                        table: def.name.clone(),
+                    })
             })
             .collect();
         events.sort();

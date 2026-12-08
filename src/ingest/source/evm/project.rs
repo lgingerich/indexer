@@ -5,8 +5,8 @@ use alloy_consensus::transaction::to_eip155_value;
 use alloy_network::TransactionResponse;
 use alloy_network::any::{AnyRpcBlock, AnyRpcTransaction, AnyTransactionReceipt, AnyTxEnvelope};
 use alloy_network::eip2718::Typed2718 as _;
-use alloy_primitives::{B256, U8, U64, U128, U256};
-use alloy_rpc_types_eth::Log as RpcLog;
+use alloy_primitives::{B256, Bloom, U8, U64, U128, U256};
+use alloy_rpc_types_eth::{BlockTransactions, Log as RpcLog, Withdrawals};
 use alloy_serde::OtherFields;
 
 use super::plan::{FetchPlan, LogSource};
@@ -96,8 +96,9 @@ pub fn decode_block(batch: RpcBatch) -> Result<FetchedBlock, SourceError> {
         meta,
         events: project(
             meta,
-            block.as_ref(),
-            receipts.as_deref(),
+            block,
+            None,
+            receipts,
             logs.as_deref(),
             FetchPlan::new(Datasets::all()),
         )?,
@@ -118,8 +119,9 @@ pub fn decode_block(batch: RpcBatch) -> Result<FetchedBlock, SourceError> {
 /// list rather than fail.
 pub(super) fn project(
     meta: BlockMeta,
-    block: Option<&AnyRpcBlock>,
-    receipts: Option<&[AnyTransactionReceipt]>,
+    block: Option<AnyRpcBlock>,
+    logs_bloom: Option<&Bloom>,
+    receipts: Option<Vec<AnyTransactionReceipt>>,
     logs: Option<&[RpcLog]>,
     plan: FetchPlan,
 ) -> Result<Vec<Event>, SourceError> {
@@ -137,7 +139,7 @@ pub(super) fn project(
     }
 
     let mut rows = BlockRows::default();
-    if let Some(block) = block {
+    let bloom = if let Some(mut block) = block {
         let header = &block.0.inner.header;
         if header.number != meta.height || header.hash != meta.hash {
             return Err(malformed(
@@ -145,19 +147,18 @@ pub(super) fn project(
                 format!("block {} at {} is not {meta:?}", header.hash, header.number),
             ));
         }
+        let bloom = header.inner.logs_bloom;
         if plan.block_row() {
-            rows.block = Some(decode_header(block));
+            rows.block = Some(decode_header(&mut block));
         }
         append_body(&mut rows, block, receipts, plan, meta)?;
-    }
+        Some(bloom)
+    } else {
+        logs_bloom.copied()
+    };
     if let Some(logs) = logs {
-        if let Some(block) = block {
-            check_logs_present(
-                LOGS,
-                meta.height,
-                !logs.is_empty(),
-                &block.0.inner.header.inner.logs_bloom,
-            )?;
+        if let Some(bloom) = bloom {
+            check_logs_present(LOGS, meta.height, !logs.is_empty(), &bloom)?;
         }
         for log in logs {
             rows.logs.push(get_logs_record(
@@ -177,23 +178,20 @@ pub(super) fn project(
 /// body read for the block row alone appends nothing here.
 fn append_body(
     rows: &mut BlockRows,
-    block: &AnyRpcBlock,
-    receipts: Option<&[AnyTransactionReceipt]>,
+    block: AnyRpcBlock,
+    receipts: Option<Vec<AnyTransactionReceipt>>,
     plan: FetchPlan,
     meta: BlockMeta,
 ) -> Result<(), SourceError> {
     if !plan.transactions() {
         return Ok(());
     }
-    let transactions = block
-        .0
-        .inner
-        .transactions
-        .as_transactions()
-        .ok_or_else(|| malformed(BLOCK, "block returned transaction hashes only"))?;
+    let BlockTransactions::Full(transactions) = block.0.inner.transactions else {
+        return Err(malformed(BLOCK, "block returned transaction hashes only"));
+    };
     let receipts = receipts.ok_or_else(|| malformed(RECEIPTS, "receipts were not fetched"))?;
-    check_receipts_answer(receipts, transactions.len(), meta.hash)?;
-    for (position, (transaction, receipt)) in transactions.iter().zip(receipts).enumerate() {
+    check_receipts_answer(&receipts, transactions.len(), meta.hash)?;
+    for (position, (transaction, receipt)) in transactions.into_iter().zip(receipts).enumerate() {
         let tx_index = position as u64;
         if receipt.transaction_index != Some(tx_index)
             || receipt.transaction_hash != transaction.tx_hash()
@@ -222,7 +220,7 @@ fn append_body(
             }
         }
         rows.transactions.push((
-            decode_transaction(transaction, receipt, tx_index, meta),
+            decode_transaction(&transaction, &receipt, tx_index, meta),
             own,
         ));
     }
@@ -327,7 +325,14 @@ fn get_logs_record(
 /// carry is not: the pre-Byzantium `stateRoot` in place of a `status` (alloy's
 /// `coerce_status` maps that variant to `true`, so a pre-Byzantium failure would read
 /// as a success). A consumer needing it reads the receipt.
-fn decode_header(block: &AnyRpcBlock) -> Block {
+fn decode_header(block: &mut AnyRpcBlock) -> Block {
+    let withdrawals = block
+        .0
+        .inner
+        .withdrawals
+        .take()
+        .map(Withdrawals::into_inner);
+    let ommers = std::mem::take(&mut block.0.inner.uncles);
     let header = &block.0.inner.header;
     let transactions = &block.0.inner.transactions;
     let extra = &block.0.other;
@@ -356,17 +361,12 @@ fn decode_header(block: &AnyRpcBlock) -> Block {
         excess_blob_gas: header.inner.excess_blob_gas,
         parent_beacon_block_root: header.inner.parent_beacon_block_root,
         mix_hash: header.inner.mix_hash,
-        withdrawals: block
-            .0
-            .inner
-            .withdrawals
-            .as_ref()
-            .map(|withdrawals| withdrawals.to_vec()),
+        withdrawals,
         requests_hash: header.inner.requests_hash,
         l1_block_number: quantity(extra, "l1BlockNumber"),
         send_count: quantity(extra, "sendCount"),
         send_root: extra.get_deserialized("sendRoot").and_then(Result::ok),
-        ommers: block.0.inner.uncles.clone(),
+        ommers,
         transaction_hashes: transactions.hashes().collect(),
     }
 }

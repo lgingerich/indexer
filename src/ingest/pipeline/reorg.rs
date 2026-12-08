@@ -23,13 +23,13 @@ impl<S: BlockSource + 'static, K: EnvelopeSink> Machine<S, K> {
         if head == tip {
             return Ok(());
         }
+        if head.height > tip.height {
+            return self.catch_up(tip, head).await;
+        }
         // An observation already retained at its height needs no work, even if a later
         // block ends up orphaned: only the identity at that height matters.
         if self.accepted(head.height) == Some(head) {
             return Ok(());
-        }
-        if head.height > tip.height {
-            return self.catch_up(tip, head).await;
         }
         // Below every remembered block, the window cannot match the head, but the head
         // may still be an ancestor of what was accepted: a node behind the store, as a
@@ -96,6 +96,42 @@ impl<S: BlockSource + 'static, K: EnvelopeSink> Machine<S, K> {
         target: BlockMeta,
     ) -> Result<(), PipelineError> {
         let source = Arc::clone(&self.source);
+        if target.height.saturating_sub(tip.height) > 1 && source.backfill_span() > 1 {
+            let mut fetches = Prefetch::new(Self::next(tip.height)?, source.backfill_concurrency());
+            let mut fetch = |from, to| {
+                let source = Arc::clone(&source);
+                async move { source.fetch_blocks(from, to).await }
+            };
+            while tip.height < target.height {
+                fetches.fill(target.height, || source.backfill_span(), &mut fetch)?;
+                let Some((from, to, blocks)) = fetches.next().await else {
+                    break;
+                };
+                let blocks = blocks?;
+                if u64::try_from(blocks.len()).ok() != Some(to - from + 1) {
+                    return Err(PipelineError::InvalidRange {
+                        from,
+                        to,
+                        returned: blocks.len(),
+                    });
+                }
+                fetches.fill(target.height, || source.backfill_span(), &mut fetch)?;
+                for (height, block) in (from..=to).zip(blocks) {
+                    let meta = Self::marker(block.meta, height)?;
+                    if Self::validate_link(tip, meta).is_ok() {
+                        self.commit(meta, block.events).await?;
+                        tip = meta;
+                        continue;
+                    }
+                    drop(fetches);
+                    if self.header(target.height).await? != target {
+                        return Err(PipelineError::UnstableSource);
+                    }
+                    return self.handle_reorg(target, meta).await;
+                }
+            }
+            return Ok(());
+        }
         let mut fetches = Prefetch::new(Self::next(tip.height)?, source.backfill_concurrency());
         let mut fetch = |height, _| {
             let source = Arc::clone(&source);

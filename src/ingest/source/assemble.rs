@@ -32,7 +32,14 @@ impl BlockRows {
             transactions,
             logs,
         } = self;
-        let mut events = Vec::new();
+        let capacity = usize::from(block.is_some())
+            + transactions
+                .iter()
+                .map(|(_, own)| 1 + own.len())
+                .sum::<usize>()
+            + logs.len()
+            + 1;
+        let mut events = Vec::with_capacity(capacity);
         events.extend(block.map(|block| Event::Block(Box::new(block))));
         for (transaction, own) in transactions {
             events.push(Event::Transaction(Box::new(transaction)));

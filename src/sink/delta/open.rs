@@ -8,8 +8,6 @@ use std::time::Duration;
 
 use deltalake::logstore::object_store::GetOptions;
 use deltalake::logstore::{ObjectStoreRef, store_for};
-use deltalake::parquet::basic::{Compression, ZstdLevel};
-use deltalake::parquet::file::properties::WriterProperties;
 use deltalake::{
     DeltaTable, DeltaTableBuilder, DeltaTableError, ObjectStoreError, ensure_table_uri,
 };
@@ -20,7 +18,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::arrow::{self, PARTITION};
-use super::lake::{CONCURRENT_CHECKPOINTS, Lake, commit_properties};
+use super::lake::{CONCURRENT_CHECKPOINTS, Lake, commit_properties, zstd_writer};
 use super::{COMMIT_DEADLINE, CONCURRENT_TABLES, DeltaSettings, DeltaSink, Phase, maintenance};
 use crate::secret::Secret;
 use crate::sink::batch::Batch;
@@ -92,9 +90,7 @@ impl DeltaSink {
             schema,
             committed: HashMap::new(),
             window: settings.undo_window,
-            writer: WriterProperties::builder()
-                .set_compression(Compression::ZSTD(ZstdLevel::default()))
-                .build(),
+            writer: zstd_writer(),
             published_tip: Arc::new(AtomicU64::new(0)),
             maintenance: None,
             phase: Phase::Ready,
@@ -194,6 +190,12 @@ impl Storage {
     }
 }
 
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage").finish_non_exhaustive()
+    }
+}
+
 /// What opening a table that does not exist does, and how many heights one of its
 /// partitions covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,19 +213,47 @@ pub(super) async fn open_existing(
     uri: String,
     def: &Arc<TableDef>,
 ) -> Result<Option<Lake>, StoreError> {
-    let exists = storage
+    let checkpoints = Arc::new(Semaphore::new(CONCURRENT_CHECKPOINTS));
+    open_table_optional(storage, uri, def, checkpoints).await
+}
+
+/// Opens an existing table of `def` at `uri` in a single load, returning `Ok(None)` when
+/// no table exists there yet. Never writes table properties or reads checkpoint hints.
+async fn open_table_optional(
+    storage: &Storage,
+    uri: String,
+    def: &Arc<TableDef>,
+    checkpoints: Arc<Semaphore>,
+) -> Result<Option<Lake>, StoreError> {
+    let name = def.name.as_str();
+    if def.position(PARTITION).is_some() {
+        return Err(StoreError::Reserved {
+            table: name.to_owned(),
+            column: PARTITION.to_owned(),
+        });
+    }
+    let expected =
+        arrow::delta_schema(def).map_err(StoreError::engine(Operation::Create, Some(name)))?;
+    let table = storage
         .table(&uri)
         .await
-        .map_err(StoreError::engine(Operation::Open, Some(&def.name)))?
-        .version()
-        .is_some();
-    if !exists {
+        .map_err(StoreError::engine(Operation::Open, Some(name)))?;
+    if table.version().is_none() {
         return Ok(None);
     }
-    let checkpoints = Arc::new(Semaphore::new(CONCURRENT_CHECKPOINTS));
-    open_table(storage, uri, def, Missing::Refuse, checkpoints)
-        .await
-        .map(Some)
+    check(&table, &expected, name)?;
+    let width = partition_width(&table, name)?;
+    let arrow =
+        arrow::arrow_schema(def).map_err(StoreError::engine(Operation::Create, Some(name)))?;
+    Ok(Some(Lake {
+        def: Arc::clone(def),
+        arrow,
+        table,
+        width,
+        checkpointed: 0,
+        checkpoints,
+        reopened: Arc::default(),
+    }))
 }
 
 /// Opens the table of `def` at `uri`, creating it when it does not exist as `missing`
@@ -274,26 +304,25 @@ pub(super) async fn open_table(
         (0, width)
     } else {
         check(&table, &expected, name)?;
-        let width = match missing {
+        match missing {
             Missing::Create { width } => {
                 if partitioned {
                     check_width(&table, width, name)?;
                 }
-                width
+                keep_stats(&mut table, def).await?;
+                // Only a hint: without it the next checkpoint comes early, which is no reason to
+                // stop the run.
+                let checkpointed = match last_checkpoint(&table).await {
+                    Ok(version) => version.unwrap_or_default(),
+                    Err(error) => {
+                        warn!(table = name, %error, "lake checkpoint hint unreadable; counting from zero");
+                        0
+                    }
+                };
+                (checkpointed, width)
             }
-            Missing::Refuse => partition_width(&table, name)?,
-        };
-        keep_stats(&mut table, def).await?;
-        // Only a hint: without it the next checkpoint comes early, which is no reason to
-        // stop the run.
-        let checkpointed = match last_checkpoint(&table).await {
-            Ok(version) => version.unwrap_or_default(),
-            Err(error) => {
-                warn!(table = name, %error, "lake checkpoint hint unreadable; counting from zero");
-                0
-            }
-        };
-        (checkpointed, width)
+            Missing::Refuse => (0, partition_width(&table, name)?),
+        }
     };
     let arrow =
         arrow::arrow_schema(def).map_err(StoreError::engine(Operation::Create, Some(name)))?;

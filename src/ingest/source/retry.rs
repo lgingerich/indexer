@@ -421,7 +421,6 @@ where
         let backoff = self.backoff.clone();
         Box::pin(async move {
             let request = &req;
-            let ranged = request.requests().iter().any(spans_heights);
             backoff
                 .run(
                     "rpc",
@@ -443,7 +442,7 @@ where
                     },
                     |result| {
                         // A ranged log query that timed out goes back to be split.
-                        if ranged && timed_out(result) {
+                        if timed_out(result) && request.requests().iter().any(spans_heights) {
                             return Attempt::Failed;
                         }
                         judge(request, result)
@@ -464,12 +463,6 @@ where
 fn judge(request: &RequestPacket, result: &Result<ResponsePacket, TransportError>) -> Attempt {
     match result {
         Ok(response) => {
-            let ranged: Vec<_> = request
-                .requests()
-                .iter()
-                .filter(|call| spans_heights(call))
-                .map(SerializedRequest::id)
-                .collect();
             let mut errors = response
                 .responses()
                 .iter()
@@ -481,7 +474,11 @@ fn judge(request: &RequestPacket, result: &Result<ResponsePacket, TransportError
             let Some((_, error)) = errors.find(|(id, error)| {
                 error.is_retry_err()
                     && !not_reached(&error.message)
-                    && !(error.code == LIMIT_EXCEEDED && ranged.contains(id))
+                    && !(error.code == LIMIT_EXCEEDED
+                        && request
+                            .requests()
+                            .iter()
+                            .any(|call| call.id() == *id && spans_heights(call)))
             }) else {
                 return Attempt::Failed;
             };

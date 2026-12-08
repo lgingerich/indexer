@@ -95,8 +95,9 @@
 mod column;
 mod error;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use serde::Deserialize;
@@ -104,7 +105,7 @@ use tracing::warn;
 
 use super::abi::{Abi, AddressSlot, EventKey};
 use super::derive::{DERIVATIONS, Derivation, Derivations};
-use crate::sink::table::{MAX_IDENTIFIER, Schema, snake_case};
+use crate::sink::table::{MAX_IDENTIFIER, Schema, Table, TableId, snake_case};
 use crate::wire::envelope::ChainId;
 use column::param;
 pub use error::CatalogError;
@@ -165,9 +166,9 @@ pub(crate) type EntryId = usize;
 #[derive(Debug)]
 pub(crate) struct Entry {
     /// The protocol tag decoded records carry.
-    pub(crate) protocol: String,
+    pub(crate) protocol: Arc<str>,
     /// The contract's name, from its first ABI file, for example `UniswapV3Pool`.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// Every event the contract can emit.
     pub(crate) abi: Abi,
     /// The contracts its instances create, keyed by the creating event.
@@ -298,8 +299,8 @@ impl Catalog {
                 .extend(seeds.iter().map(|&address| (address, id)));
             rules.extend(spec.created_by.into_iter().map(|rule| (id, rule)));
             self.entries.push(Entry {
-                protocol: protocol.clone(),
-                name,
+                protocol: Arc::from(protocol.as_str()),
+                name: Arc::from(name.as_str()),
                 abi,
                 rules: HashMap::new(),
                 before_lake,
@@ -398,11 +399,36 @@ impl Catalog {
         &self.schema
     }
 
+    /// Prunes derivations and ABI decoding work to only what `subscribed` tables require,
+    /// while leaving factory discovery rules and `self.schema` intact.
+    pub(crate) fn retain_subscribed(&mut self, subscribed: &HashSet<TableId>) {
+        let schema = &self.schema;
+        self.derivations.retain(|table| {
+            schema
+                .derived_table(table)
+                .is_some_and(|def| subscribed.contains(&def.id))
+        });
+        let emit_all_decoded = subscribed.contains(&TableId::Dataset(Table::Decoded));
+        for (entry_id, entry) in self.entries.iter_mut().enumerate() {
+            let protocol = &entry.protocol;
+            let contract = &entry.name;
+            let derivations = &self.derivations;
+            entry.abi.configure_subscription(|key, event_id| {
+                let emit_decoded = emit_all_decoded
+                    || schema
+                        .event_table_by_parts(protocol, contract, event_id)
+                        .is_some_and(|def| subscribed.contains(&def.id));
+                let need_decode = emit_decoded || derivations.has(entry_id, key);
+                (need_decode, emit_decoded)
+            });
+        }
+    }
+
     /// The entry for contract `name` of `protocol`, if the catalog has it.
     pub(crate) fn entry(&self, protocol: &str, name: &str) -> Option<EntryId> {
         self.entries
             .iter()
-            .position(|entry| entry.protocol == protocol && entry.name == name)
+            .position(|entry| entry.protocol.as_ref() == protocol && entry.name.as_ref() == name)
     }
 
     /// Declares the table of every derivation whose events a manifest declares, and binds

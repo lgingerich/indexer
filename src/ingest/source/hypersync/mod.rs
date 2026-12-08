@@ -51,8 +51,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use futures_util::stream;
-use serde::Deserializer;
 use serde::de::{self, DeserializeOwned};
+use serde::{Deserializer, Serialize};
 
 use super::retry::{Attempt, Backoff, os_seed, transient_status};
 use super::{BlockSource, FetchedBlock, HeadStream, SourceError, malformed};
@@ -231,18 +231,88 @@ fn columns<T: DeserializeOwned>() -> &'static [&'static str] {
     fields
 }
 
-/// A source that backfills one EVM chain from a `HyperSync` endpoint.
-pub struct HyperSyncSource {
-    chain: ChainId,
-    ranges: HyperSyncRanges,
-    finality_depth: NonZeroU64,
+/// Shared HTTP transport, URLs, bearer auth, and retry backoff for `HyperSync` clients.
+struct HyperSyncClient {
     client: reqwest::Client,
     query_url: reqwest::Url,
     height_url: reqwest::Url,
     /// The API token, sent as a bearer token. Never logged: `Debug` leaves it out.
     token: String,
-    plan: Plan,
     backoff: Backoff,
+}
+
+impl HyperSyncClient {
+    fn new(url: &str, token: &str) -> Result<Self, SourceError> {
+        let base = reqwest::Url::parse(url).map_err(|error| {
+            malformed(
+                "HyperSync endpoint",
+                format!("{url:?} is not a URL: {error}"),
+            )
+        })?;
+        let endpoint = |path: &str| {
+            base.join(path).map_err(|error| {
+                malformed(
+                    "HyperSync endpoint",
+                    format!("{url:?} cannot take {path}: {error}"),
+                )
+            })
+        };
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()?,
+            query_url: endpoint("query")?,
+            height_url: endpoint("height")?,
+            token: token.to_owned(),
+            backoff: Backoff::new(os_seed()),
+        })
+    }
+
+    fn query_url(&self) -> &str {
+        self.query_url.as_str()
+    }
+
+    /// Sends a `POST /query` request through the retry backoff.
+    async fn post_query<Q: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        query: &Q,
+    ) -> Result<T, SourceError> {
+        self.send(|client| client.post(self.query_url.clone()).json(query))
+            .await
+    }
+
+    /// Sends a `GET /height` request through the retry backoff.
+    async fn get_height(&self) -> Result<Height, SourceError> {
+        self.send(|client| client.get(self.height_url.clone()))
+            .await
+    }
+
+    /// Sends a request and decodes the answer, retrying a refused rate, an overloaded
+    /// backend, or a dropped connection through the client's [`Backoff`], as the RPC
+    /// source retries its calls. After the last retry, the last error is returned as it
+    /// was.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<T, SourceError> {
+        let request = &request;
+        self.backoff
+            .run(
+                CONTEXT,
+                || answer(request(&self.client), &self.token),
+                judge,
+            )
+            .await
+    }
+}
+
+/// A source that backfills one EVM chain from a `HyperSync` endpoint.
+pub struct HyperSyncSource {
+    chain: ChainId,
+    ranges: HyperSyncRanges,
+    finality_depth: NonZeroU64,
+    http: HyperSyncClient,
+    plan: Plan,
 }
 
 /// How backfill cuts the chain for this source: ranges of `span` heights, `concurrency`
@@ -276,32 +346,12 @@ impl HyperSyncSource {
         ranges: HyperSyncRanges,
         finality_depth: NonZeroU64,
     ) -> Result<Self, SourceError> {
-        let base = reqwest::Url::parse(url).map_err(|error| {
-            malformed(
-                "HyperSync endpoint",
-                format!("{url:?} is not a URL: {error}"),
-            )
-        })?;
-        let endpoint = |path: &str| {
-            base.join(path).map_err(|error| {
-                malformed(
-                    "HyperSync endpoint",
-                    format!("{url:?} cannot take {path}: {error}"),
-                )
-            })
-        };
         Ok(Self {
             chain: chain.into(),
             ranges,
             finality_depth,
-            client: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()?,
-            query_url: endpoint("query")?,
-            height_url: endpoint("height")?,
-            token: token.to_owned(),
+            http: HyperSyncClient::new(url, token)?,
             plan: Plan::new(datasets),
-            backoff: Backoff::new(os_seed()),
         })
     }
 
@@ -317,30 +367,7 @@ impl HyperSyncSource {
             logs: plan.reads_logs().then_some([All {}]),
             field_selection: plan.fields,
         };
-        self.send(|client| client.post(self.query_url.clone()).json(&query))
-            .await
-    }
-
-    /// Sends a request and decodes the answer, retrying a refused rate, an overloaded
-    /// backend, or a dropped connection through the source's [`Backoff`], as the RPC
-    /// source retries its calls. After the last retry, the last error is returned as it
-    /// was.
-    async fn send<T: DeserializeOwned>(
-        &self,
-        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<T, SourceError> {
-        let request = &request;
-        self.backoff
-            .run(CONTEXT, || self.attempt(request), judge)
-            .await
-    }
-
-    /// One try at a request.
-    async fn attempt<T: DeserializeOwned>(
-        &self,
-        request: &impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<T, SourceError> {
-        answer(request(&self.client), &self.token).await
+        self.http.post_query(&query).await
     }
 
     /// The header at `height`, read alone.
@@ -417,7 +444,7 @@ impl fmt::Debug for HyperSyncSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HyperSyncSource")
             .field("chain", &self.chain)
-            .field("query_url", &self.query_url.as_str())
+            .field("query_url", &self.http.query_url())
             .field("datasets", &self.plan.datasets)
             .finish_non_exhaustive()
     }
@@ -485,11 +512,7 @@ impl BlockSource for HyperSyncSource {
     async fn fetch_header(&self, height: Option<u64>) -> Result<BlockMeta, SourceError> {
         let height = match height {
             Some(height) => height,
-            None => {
-                self.send::<Height>(|client| client.get(self.height_url.clone()))
-                    .await?
-                    .height
-            }
+            None => self.http.get_height().await?.height,
         };
         self.header_at(height).await
     }

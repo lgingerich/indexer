@@ -92,6 +92,7 @@ async fn opening_repairs_rows_a_stopped_commit_left_behind() {
         let rows: Vec<_> = rows
             .iter()
             .filter(|row| row.table().id == TableId::Dataset(table))
+            .cloned()
             .collect();
         sink.append_some(position, &rows).await.expect("appended");
     }
@@ -114,7 +115,7 @@ async fn opening_with_no_ledger_keeps_no_block_rows() {
     let row = schema
         .row(&chain, &block(1, 0)[0].event)
         .expect("a block row");
-    sink.append_some(position, &[&row]).await.expect("appended");
+    sink.append_some(position, &[row]).await.expect("appended");
     drop(sink);
 
     let mut reopened = open(&dir).await;

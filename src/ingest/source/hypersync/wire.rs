@@ -73,12 +73,12 @@ pub(super) struct Batch {
 /// query selects only some columns.
 #[derive(Debug, Deserialize)]
 pub(super) struct RawBlock {
-    pub(super) number: Quantity,
+    pub(super) number: QuantityU64,
     pub(super) hash: B256,
     pub(super) parent_hash: B256,
-    pub(super) timestamp: Quantity,
+    pub(super) timestamp: QuantityU64,
     pub(super) logs_bloom: Bloom,
-    pub(super) gas_used: Quantity,
+    pub(super) gas_used: QuantityU64,
     #[serde(default)]
     pub(super) nonce: Option<B64>,
     #[serde(default)]
@@ -102,13 +102,13 @@ pub(super) struct RawBlock {
     #[serde(default)]
     pub(super) extra_data: Option<Bytes>,
     #[serde(default)]
-    pub(super) gas_limit: Option<Quantity>,
+    pub(super) gas_limit: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) base_fee_per_gas: Option<Quantity>,
+    pub(super) base_fee_per_gas: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) blob_gas_used: Option<Quantity>,
+    pub(super) blob_gas_used: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) excess_blob_gas: Option<Quantity>,
+    pub(super) excess_blob_gas: Option<QuantityU64>,
     #[serde(default)]
     pub(super) parent_beacon_block_root: Option<B256>,
     #[serde(default)]
@@ -117,9 +117,9 @@ pub(super) struct RawBlock {
     #[serde(default)]
     pub(super) withdrawals: Option<Bytes>,
     #[serde(default)]
-    pub(super) l1_block_number: Option<Quantity>,
+    pub(super) l1_block_number: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) send_count: Option<Quantity>,
+    pub(super) send_count: Option<QuantityU64>,
     #[serde(default)]
     pub(super) send_root: Option<B256>,
     /// The ommers' hashes, concatenated.
@@ -128,13 +128,13 @@ pub(super) struct RawBlock {
 }
 
 impl RawBlock {
-    pub(super) fn meta(&self) -> Result<BlockMeta, SourceError> {
-        Ok(BlockMeta {
-            height: self.number.to_u64("block number")?,
+    pub(super) const fn meta(&self) -> BlockMeta {
+        BlockMeta {
+            height: self.number.0,
             hash: self.hash,
             parent_hash: self.parent_hash,
-            timestamp: self.timestamp.to_u64("block timestamp")?,
-        })
+            timestamp: self.timestamp.0,
+        }
     }
 
     /// The `blocks` row, with the block's transaction hashes in index order.
@@ -163,12 +163,12 @@ impl RawBlock {
             total_difficulty: self.total_difficulty.map(|difficulty| difficulty.0),
             size: self.size.map(|size| size.0),
             extra_data: required(self.extra_data, "extra_data")?,
-            gas_limit: required(self.gas_limit, "gas_limit")?.to_u64("gas_limit")?,
-            gas_used: self.gas_used.to_u64("gas_used")?,
+            gas_limit: required(self.gas_limit, "gas_limit")?.0,
+            gas_used: self.gas_used.0,
             transaction_count: transaction_hashes.len() as u64,
-            base_fee_per_gas: optional_u64(self.base_fee_per_gas, "base_fee_per_gas")?,
-            blob_gas_used: optional_u64(self.blob_gas_used, "blob_gas_used")?,
-            excess_blob_gas: optional_u64(self.excess_blob_gas, "excess_blob_gas")?,
+            base_fee_per_gas: self.base_fee_per_gas.map(|v| v.0),
+            blob_gas_used: self.blob_gas_used.map(|v| v.0),
+            excess_blob_gas: self.excess_blob_gas.map(|v| v.0),
             parent_beacon_block_root: self.parent_beacon_block_root,
             mix_hash: self.mix_hash,
             withdrawals: self
@@ -178,8 +178,8 @@ impl RawBlock {
                 .transpose()?,
             // `HyperSync` serves no `requestsHash`, so a backfilled Ethereum block has none.
             requests_hash: None,
-            l1_block_number: optional_u64(self.l1_block_number, "l1_block_number")?,
-            send_count: optional_u64(self.send_count, "send_count")?,
+            l1_block_number: self.l1_block_number.map(|v| v.0),
+            send_count: self.send_count.map(|v| v.0),
             send_root: self.send_root,
             ommers: hashes(self.uncles.as_ref(), "uncles")?,
             transaction_hashes,
@@ -191,11 +191,11 @@ impl RawBlock {
 #[derive(Debug, Deserialize)]
 pub(super) struct RawTransaction {
     pub(super) block_hash: B256,
-    pub(super) block_number: Quantity,
-    pub(super) transaction_index: Quantity,
+    pub(super) block_number: QuantityU64,
+    pub(super) transaction_index: QuantityU64,
     pub(super) hash: TxHash,
     #[serde(default)]
-    pub(super) nonce: Option<Quantity>,
+    pub(super) nonce: Option<QuantityU64>,
     #[serde(default)]
     pub(super) from: Option<Address>,
     #[serde(default)]
@@ -203,21 +203,21 @@ pub(super) struct RawTransaction {
     #[serde(default)]
     pub(super) value: Option<Quantity>,
     #[serde(default)]
-    pub(super) gas: Option<Quantity>,
+    pub(super) gas: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) gas_price: Option<Quantity>,
+    pub(super) gas_price: Option<QuantityU128>,
     #[serde(default)]
-    pub(super) max_fee_per_gas: Option<Quantity>,
+    pub(super) max_fee_per_gas: Option<QuantityU128>,
     #[serde(default)]
-    pub(super) max_priority_fee_per_gas: Option<Quantity>,
+    pub(super) max_priority_fee_per_gas: Option<QuantityU128>,
     #[serde(default)]
-    pub(super) max_fee_per_blob_gas: Option<Quantity>,
+    pub(super) max_fee_per_blob_gas: Option<QuantityU128>,
     #[serde(default)]
     pub(super) input: Option<Bytes>,
     #[serde(default, rename = "type")]
-    pub(super) transaction_type: Option<Quantity>,
+    pub(super) transaction_type: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) chain_id: Option<Quantity>,
+    pub(super) chain_id: Option<QuantityU64>,
     /// Bincode; see [`access_list`].
     #[serde(default)]
     pub(super) access_list: Option<Bytes>,
@@ -233,32 +233,32 @@ pub(super) struct RawTransaction {
     pub(super) s: Option<Quantity>,
     /// As the node reports it: a legacy transaction's EIP-155 value, a typed one's parity.
     #[serde(default)]
-    pub(super) v: Option<Quantity>,
+    pub(super) v: Option<QuantityU128>,
     #[serde(default)]
-    pub(super) y_parity: Option<Quantity>,
+    pub(super) y_parity: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) status: Option<Quantity>,
+    pub(super) status: Option<QuantityU64>,
     /// The pre-Byzantium post-state root a receipt carries instead of a status.
     #[serde(default)]
     pub(super) root: Option<B256>,
     #[serde(default)]
-    pub(super) gas_used: Option<Quantity>,
+    pub(super) gas_used: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) cumulative_gas_used: Option<Quantity>,
+    pub(super) cumulative_gas_used: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) effective_gas_price: Option<Quantity>,
+    pub(super) effective_gas_price: Option<QuantityU128>,
     #[serde(default)]
     pub(super) contract_address: Option<Address>,
     #[serde(default)]
     pub(super) logs_bloom: Option<Bloom>,
     #[serde(default)]
-    pub(super) blob_gas_used: Option<Quantity>,
+    pub(super) blob_gas_used: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) blob_gas_price: Option<Quantity>,
+    pub(super) blob_gas_price: Option<QuantityU128>,
     #[serde(default)]
-    pub(super) gas_used_for_l1: Option<Quantity>,
+    pub(super) gas_used_for_l1: Option<QuantityU64>,
     #[serde(default)]
-    pub(super) l1_block_number: Option<Quantity>,
+    pub(super) l1_block_number: Option<QuantityU64>,
 }
 
 impl RawTransaction {
@@ -271,25 +271,20 @@ impl RawTransaction {
     ) -> Result<Transaction, SourceError> {
         Ok(Transaction {
             hash: self.hash,
-            nonce: required(self.nonce, "nonce")?.to_u64("nonce")?,
+            nonce: required(self.nonce, "nonce")?.0,
             transaction_index,
             from: required(self.from, "from")?,
             to: self.to,
             value: required(self.value, "value")?.0,
-            gas: required(self.gas, "gas")?.to_u64("gas")?,
-            gas_price: optional_u128(self.gas_price, "gas_price")?,
-            max_fee_per_gas: optional_u128(self.max_fee_per_gas, "max_fee_per_gas")?,
-            max_priority_fee_per_gas: optional_u128(
-                self.max_priority_fee_per_gas,
-                "max_priority_fee_per_gas",
-            )?,
-            max_fee_per_blob_gas: optional_u128(self.max_fee_per_blob_gas, "max_fee_per_blob_gas")?,
+            gas: required(self.gas, "gas")?.0,
+            gas_price: self.gas_price.map(|v| v.0),
+            max_fee_per_gas: self.max_fee_per_gas.map(|v| v.0),
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas.map(|v| v.0),
+            max_fee_per_blob_gas: self.max_fee_per_blob_gas.map(|v| v.0),
             input: required(self.input, "input")?,
-            transaction_type: u8::try_from(
-                required(self.transaction_type, "type")?.to_u64("type")?,
-            )
-            .map_err(|_overflow| malformed(CONTEXT, "transaction type is above 255"))?,
-            chain_id: optional_u64(self.chain_id, "chain_id")?,
+            transaction_type: u8::try_from(required(self.transaction_type, "type")?.0)
+                .map_err(|_overflow| malformed(CONTEXT, "transaction type is above 255"))?,
+            chain_id: self.chain_id.map(|v| v.0),
             access_list: self
                 .access_list
                 .as_ref()
@@ -307,31 +302,32 @@ impl RawTransaction {
                 .transpose()?,
             r: self.r.map(|r| r.0),
             s: self.s.map(|s| s.0),
-            v: optional_u128(self.v, "v")?,
-            y_parity: optional_u64(self.y_parity, "y_parity")?
+            v: self.v.map(|v| v.0),
+            y_parity: self
+                .y_parity
                 .map(|parity| {
-                    u8::try_from(parity)
+                    u8::try_from(parity.0)
                         .map_err(|_overflow| malformed(CONTEXT, "y_parity is above 255"))
                 })
                 .transpose()?,
             // As alloy reads an RPC receipt: a status when there is one, and success for a
             // pre-Byzantium receipt, which has a state root instead.
             receipt_status: match (self.status, self.root) {
-                (Some(status), _) => status.to_u64("status")? == 1,
+                (Some(status), _) => status.0 == 1,
                 (None, Some(_)) => true,
                 (None, None) => return Err(missing("status")),
             },
-            receipt_gas_used: required(self.gas_used, "gas_used")?.to_u64("gas_used")?,
+            receipt_gas_used: required(self.gas_used, "gas_used")?.0,
             receipt_cumulative_gas_used: required(self.cumulative_gas_used, "cumulative_gas_used")?
-                .to_u64("cumulative_gas_used")?,
+                .0,
             receipt_effective_gas_price: required(self.effective_gas_price, "effective_gas_price")?
-                .to_u128("effective_gas_price")?,
+                .0,
             receipt_contract_address: self.contract_address,
             receipt_logs_bloom: required(self.logs_bloom, "logs_bloom")?,
-            receipt_blob_gas_used: optional_u64(self.blob_gas_used, "blob_gas_used")?,
-            receipt_blob_gas_price: optional_u128(self.blob_gas_price, "blob_gas_price")?,
-            receipt_gas_used_for_l1: optional_u64(self.gas_used_for_l1, "gas_used_for_l1")?,
-            receipt_l1_block_number: optional_u64(self.l1_block_number, "l1_block_number")?,
+            receipt_blob_gas_used: self.blob_gas_used.map(|v| v.0),
+            receipt_blob_gas_price: self.blob_gas_price.map(|v| v.0),
+            receipt_gas_used_for_l1: self.gas_used_for_l1.map(|v| v.0),
+            receipt_l1_block_number: self.l1_block_number.map(|v| v.0),
             log_count,
             block_timestamp: meta.timestamp,
             block_number: meta.height,
@@ -344,9 +340,9 @@ impl RawTransaction {
 #[derive(Debug, Deserialize)]
 pub(super) struct RawLog {
     pub(super) block_hash: B256,
-    pub(super) block_number: Quantity,
-    pub(super) transaction_index: Quantity,
-    pub(super) log_index: Quantity,
+    pub(super) block_number: QuantityU64,
+    pub(super) transaction_index: QuantityU64,
+    pub(super) log_index: QuantityU64,
     #[serde(default)]
     pub(super) transaction_hash: Option<TxHash>,
     #[serde(default)]
@@ -391,8 +387,8 @@ impl RawLog {
     }
 }
 
-/// An unsigned integer as `HyperSync` writes it: a JSON number, or `0x` hex that may carry
-/// leading zeros (`"0x01"`), which an RPC quantity may not.
+/// An unsigned 256-bit integer as `HyperSync` writes it: a JSON number, or `0x` hex that
+/// may carry leading zeros (`"0x01"`), which an RPC quantity may not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Quantity(pub(super) U256);
 
@@ -401,11 +397,22 @@ impl Quantity {
         u64::try_from(self.0)
             .map_err(|_overflow| malformed(CONTEXT, format!("{field} {} overflows u64", self.0)))
     }
+}
 
-    pub(super) fn to_u128(self, field: &str) -> Result<u128, SourceError> {
-        u128::try_from(self.0)
-            .map_err(|_overflow| malformed(CONTEXT, format!("{field} {} overflows u128", self.0)))
-    }
+/// A 64-bit `HyperSync` quantity, decoded directly into `u64` without a 32-byte `U256`
+/// intermediate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QuantityU64(pub(super) u64);
+
+/// A 128-bit `HyperSync` quantity, decoded directly into `u128` without a 32-byte `U256`
+/// intermediate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QuantityU128(pub(super) u128);
+
+fn strip_hex(text: &str) -> Result<&str, String> {
+    text.strip_prefix("0x")
+        .filter(|digits| !digits.is_empty())
+        .ok_or_else(|| format!("{text:?} is not 0x hex"))
 }
 
 impl<'de> Deserialize<'de> for Quantity {
@@ -432,12 +439,67 @@ impl<'de> Deserialize<'de> for Quantity {
     }
 }
 
+impl<'de> Deserialize<'de> for QuantityU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = QuantityU64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unsigned 64-bit integer, or `0x` hex")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<QuantityU64, E> {
+                Ok(QuantityU64(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<QuantityU64, E> {
+                let digits = strip_hex(v).map_err(E::custom)?;
+                u64::from_str_radix(digits, 16)
+                    .map(QuantityU64)
+                    .map_err(|error| E::custom(format!("{v:?} is not a 64-bit quantity: {error}")))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for QuantityU128 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = QuantityU128;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unsigned 128-bit integer, or `0x` hex")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<QuantityU128, E> {
+                Ok(QuantityU128(u128::from(v)))
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<QuantityU128, E> {
+                Ok(QuantityU128(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<QuantityU128, E> {
+                let digits = strip_hex(v).map_err(E::custom)?;
+                u128::from_str_radix(digits, 16)
+                    .map(QuantityU128)
+                    .map_err(|error| E::custom(format!("{v:?} is not a 128-bit quantity: {error}")))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// Parses `0x` hex, leading zeros allowed.
 pub(super) fn parse_quantity(text: &str) -> Result<Quantity, String> {
-    let digits = text
-        .strip_prefix("0x")
-        .filter(|digits| !digits.is_empty())
-        .ok_or_else(|| format!("{text:?} is not 0x hex"))?;
+    let digits = strip_hex(text)?;
     U256::from_str_radix(digits, 16)
         .map(Quantity)
         .map_err(|error| format!("{text:?} is not a 256-bit quantity: {error}"))
@@ -450,14 +512,6 @@ fn missing(field: &str) -> SourceError {
 
 pub(super) fn required<T>(value: Option<T>, field: &str) -> Result<T, SourceError> {
     value.ok_or_else(|| missing(field))
-}
-
-fn optional_u64(value: Option<Quantity>, field: &str) -> Result<Option<u64>, SourceError> {
-    value.map(|value| value.to_u64(field)).transpose()
-}
-
-fn optional_u128(value: Option<Quantity>, field: &str) -> Result<Option<u128>, SourceError> {
-    value.map(|value| value.to_u128(field)).transpose()
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! One table of the lake: its handle, how every commit to it is made, and the
 //! checkpoints started beside the writer.
 
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use deltalake::arrow::array::RecordBatch;
@@ -11,6 +12,7 @@ use deltalake::datafusion::error::DataFusionError;
 use deltalake::datafusion::prelude::{Expr, SessionConfig, SessionContext, cast, ident, lit};
 use deltalake::kernel::LogicalFileView;
 use deltalake::kernel::transaction::CommitProperties;
+use deltalake::parquet::basic::{Compression, ZstdLevel};
 use deltalake::parquet::file::properties::WriterProperties;
 use deltalake::protocol::SaveMode;
 use deltalake::{DeltaTable, checkpoints};
@@ -50,9 +52,30 @@ pub(super) const STARTUP_STREAMS: usize = 16;
 /// every restart waiting on the object store.
 pub(super) const CONTRACT_STREAMS: usize = 32;
 
+/// Standard Parquet ZSTD writer properties shared across the lake and backfill.
+pub(super) fn zstd_writer() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .build()
+}
+
+/// A `DataFusion` session configured with Parquet filter pushdown and reordering, and
+/// optionally bounded to `streams` target partitions with zero repartition threshold.
+pub(super) fn session_context(streams: Option<usize>) -> SessionContext {
+    let mut config = SessionConfig::new();
+    if let Some(streams) = streams {
+        config = config
+            .with_target_partitions(streams)
+            .with_repartition_file_min_size(0);
+    }
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    config.options_mut().execution.parquet.reorder_filters = true;
+    SessionContext::new_with_config(config)
+}
+
 /// One table: its definition, the Arrow schema its batches are built against, and the
 /// Delta table as of the last commit this process made to it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Lake {
     pub(super) def: Arc<TableDef>,
     pub(super) arrow: Arc<ArrowSchema>,
@@ -140,7 +163,7 @@ impl Lake {
     }
 
     /// `rows` as this table's Arrow batch: the CPU half of an append.
-    pub(super) fn record_batch(&self, rows: &[&Row]) -> Result<RecordBatch, StoreError> {
+    pub(super) fn record_batch(&self, rows: &[Row]) -> Result<RecordBatch, StoreError> {
         arrow::record_batch(&self.arrow, &self.def, self.width, rows)
             .map_err(StoreError::engine(Operation::Append, Some(self.name())))
     }
@@ -255,13 +278,7 @@ impl Lake {
         plan: impl FnOnce(DataFrame) -> Result<DataFrame, DataFusionError>,
     ) -> Result<Vec<RecordBatch>, StoreError> {
         let read = async {
-            let ctx = streams.map_or_else(SessionContext::new, |streams| {
-                SessionContext::new_with_config(
-                    SessionConfig::new()
-                        .with_target_partitions(streams)
-                        .with_repartition_file_min_size(0),
-                )
-            });
+            let ctx = session_context(streams);
             self.table.update_datafusion_session(&ctx.state())?;
             let provider = self.table.table_provider().await?;
             let frame = ctx.read_table(provider)?;
@@ -269,6 +286,29 @@ impl Lake {
         };
         read.await
             .map_err(StoreError::engine(Operation::Read, Some(self.name())))
+    }
+
+    /// Whether any file of this table falls in a partition overlapping `blocks` (at
+    /// partition width `width`, or any file at all when `width == 0`).
+    pub(super) fn overlaps_range(
+        &self,
+        blocks: &RangeInclusive<u64>,
+        width: u64,
+    ) -> Result<bool, StoreError> {
+        let mut found = false;
+        let low = (width > 0).then(|| arrow::partition_of(*blocks.start(), width));
+        let high = (width > 0).then(|| arrow::partition_of(*blocks.end(), width));
+        self.each_file(|partition, _| {
+            let overlaps = match (low, high) {
+                (Some(lo), Some(hi)) => partition >= lo && partition <= hi,
+                _ => true,
+            };
+            if overlaps {
+                found = true;
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     /// The newest partition any of the table's files is in, from its file list rather

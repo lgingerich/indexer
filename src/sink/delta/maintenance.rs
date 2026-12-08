@@ -145,10 +145,14 @@ pub(super) async fn maintain(
         warn!(table = %name, %error, "lake table unreadable for maintenance; retrying next pass");
         return;
     }
-    if let Err(error) = compact(name, &mut table, width, tip, window, writer).await {
-        metrics::lake_maintenance_failed("compact");
-        warn!(table = %name, %error, "lake compaction failed; retrying next pass");
-    }
+    let compacted = match compact(name, &mut table, width, tip, window, writer).await {
+        Ok(count) => Some(count),
+        Err(error) => {
+            metrics::lake_maintenance_failed("compact");
+            warn!(table = %name, %error, "lake compaction failed; retrying next pass");
+            None
+        }
+    };
     match vacuum_due(log_store).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -158,12 +162,26 @@ pub(super) async fn maintain(
             return;
         }
     }
+    if compacted.is_none()
+        && let Err(error) = table.update_state().await
+    {
+        metrics::lake_maintenance_failed("vacuum");
+        warn!(table = %name, %error, "lake state refresh failed; retrying next pass");
+        return;
+    }
     let vacuumed = vacuum(name, &mut table, retention).await;
     if let Err(error) = &vacuumed {
         metrics::lake_maintenance_failed("vacuum");
         warn!(table = %name, %error, "lake vacuum failed; retrying next pass");
     }
-    let cleaned = clean_log(name, &mut table, retention).await;
+    if !matches!(vacuumed, Ok(0))
+        && let Err(error) = table.update_state().await
+    {
+        metrics::lake_maintenance_failed("log_cleanup");
+        warn!(table = %name, %error, "lake state refresh failed; retrying next pass");
+        return;
+    }
+    let cleaned = clean_log(name, &table, retention).await;
     if let Err(error) = &cleaned {
         metrics::lake_maintenance_failed("log_cleanup");
         warn!(table = %name, %error, "lake log cleanup failed; retrying next pass");
@@ -233,7 +251,6 @@ pub(super) async fn compact(
     window: UndoWindow,
     writer: &WriterProperties,
 ) -> Result<usize, DeltaTableError> {
-    table.update_state().await?;
     let mut small: BTreeMap<i64, usize> = BTreeMap::new();
     for file in table.snapshot()?.snapshot().try_log_data()?.iter() {
         let Some(Some(partition)) = file.partition_values_map().remove(PARTITION) else {
@@ -293,7 +310,6 @@ pub(super) async fn vacuum(
     table: &mut DeltaTable,
     retention: Duration,
 ) -> Result<usize, DeltaTableError> {
-    table.update_state().await?;
     let retention = chrono::Duration::from_std(retention).unwrap_or(chrono::Duration::MAX);
     let (vacuumed, metrics) = table
         .clone()
@@ -320,10 +336,9 @@ pub(super) async fn vacuum(
 /// vacuumed after the same `retention` anyway.
 pub(super) async fn clean_log(
     name: &str,
-    table: &mut DeltaTable,
+    table: &DeltaTable,
     retention: Duration,
 ) -> Result<usize, DeltaTableError> {
-    table.update_state().await?;
     let Some(version) = table.version() else {
         return Ok(0);
     };

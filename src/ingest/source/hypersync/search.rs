@@ -10,24 +10,9 @@ use crate::ingest::source::{SourceError, malformed};
 use crate::wire::datasets::evm::Log;
 use crate::wire::envelope::BlockMeta;
 
-use super::wire::{Quantity, RawLog};
-use super::{CONTEXT, REQUEST_TIMEOUT, answer, judge};
-use crate::ingest::source::retry::{Attempt, Backoff, os_seed};
-
-/// The log columns a search returns: every column of a `logs` row.
-const LOG_FIELDS: &[&str] = &[
-    "block_number",
-    "block_hash",
-    "transaction_index",
-    "log_index",
-    "transaction_hash",
-    "address",
-    "data",
-    "topic0",
-    "topic1",
-    "topic2",
-    "topic3",
-];
+use super::wire::{QuantityU64, RawLog};
+use super::{CONTEXT, HyperSyncClient, judge};
+use crate::ingest::source::retry::Attempt;
 
 /// The block columns a search returns: those placing its logs in time.
 const BLOCK_FIELDS: &[&str] = &["number", "hash", "timestamp"];
@@ -42,19 +27,13 @@ const PAGE_PAUSE: std::time::Duration = if cfg!(test) {
 
 /// A chain's `HyperSync` endpoint, searched for logs.
 pub struct LogSearch {
-    client: reqwest::Client,
-    query_url: reqwest::Url,
-    /// Never logged: it is not in `Debug`.
-    token: String,
-    /// The pace and retries every page is sent with, as the `HyperSync` source sends its
-    /// queries.
-    backoff: Backoff,
+    http: HyperSyncClient,
 }
 
 impl std::fmt::Debug for LogSearch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogSearch")
-            .field("query_url", &self.query_url.as_str())
+            .field("query_url", &self.http.query_url())
             .finish_non_exhaustive()
     }
 }
@@ -103,9 +82,9 @@ struct Batch {
 
 #[derive(Debug, Deserialize)]
 struct Header {
-    number: Quantity,
+    number: QuantityU64,
     hash: B256,
-    timestamp: Quantity,
+    timestamp: QuantityU64,
 }
 
 impl LogSearch {
@@ -116,21 +95,8 @@ impl LogSearch {
     ///
     /// Returns a typed error when `url` is not a URL, or the HTTP client cannot be built.
     pub fn new(url: &str, token: &str) -> Result<Self, SourceError> {
-        let query_url = reqwest::Url::parse(url)
-            .and_then(|base| base.join("query"))
-            .map_err(|error| {
-                malformed(
-                    "HyperSync endpoint",
-                    format!("{url:?} is not a URL: {error}"),
-                )
-            })?;
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()?,
-            query_url,
-            token: token.to_owned(),
-            backoff: Backoff::new(os_seed()),
+            http: HyperSyncClient::new(url, token)?,
         })
     }
 
@@ -152,6 +118,7 @@ impl LogSearch {
         let mut logs = Vec::new();
         let mut from_block = 0;
         let mut pages = 0_u64;
+        let log_fields = super::columns::<RawLog>();
         while from_block < to_block {
             let query = Query {
                 from_block,
@@ -162,7 +129,7 @@ impl LogSearch {
                 }],
                 field_selection: Fields {
                     block: BLOCK_FIELDS,
-                    log: LOG_FIELDS,
+                    log: log_fields,
                 },
             };
             let response = self.page(&query).await?;
@@ -210,10 +177,7 @@ impl LogSearch {
     /// or down. Any other error, such as a refused token, is returned.
     async fn page(&self, query: &Query<'_>) -> Result<Response, SourceError> {
         loop {
-            let answer = self
-                .backoff
-                .run(CONTEXT, || self.request(query), judge)
-                .await;
+            let answer = self.http.post_query(query).await;
             match &answer {
                 Err(error) if matches!(judge(&answer), Attempt::Transient { .. }) => {
                     tracing::warn!(%error, from_block = query.from_block,
@@ -224,27 +188,19 @@ impl LogSearch {
             }
         }
     }
-
-    async fn request(&self, query: &Query<'_>) -> Result<Response, SourceError> {
-        answer(
-            self.client.post(self.query_url.clone()).json(query),
-            &self.token,
-        )
-        .await
-    }
 }
 
 /// `batch`'s logs, each placed in its block.
 fn rows(batch: Batch) -> Result<Vec<Log>, SourceError> {
-    let mut blocks = std::collections::HashMap::new();
+    let mut blocks = std::collections::HashMap::with_capacity(batch.blocks.len());
     for header in batch.blocks {
         blocks.insert(
             header.hash,
             BlockMeta {
-                height: header.number.to_u64("block number")?,
+                height: header.number.0,
                 hash: header.hash,
                 parent_hash: B256::ZERO,
-                timestamp: header.timestamp.to_u64("block timestamp")?,
+                timestamp: header.timestamp.0,
             },
         );
     }
@@ -255,8 +211,8 @@ fn rows(batch: Batch) -> Result<Vec<Log>, SourceError> {
             let meta = *blocks
                 .get(&log.block_hash)
                 .ok_or_else(|| malformed(CONTEXT, "a log's block was not returned"))?;
-            let transaction_index = log.transaction_index.to_u64("transaction_index")?;
-            let log_index = log.log_index.to_u64("log_index")?;
+            let transaction_index = log.transaction_index.0;
+            let log_index = log.log_index.0;
             log.into_log(meta, transaction_index, log_index)
         })
         .collect()

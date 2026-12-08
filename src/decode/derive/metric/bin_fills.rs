@@ -38,7 +38,11 @@ pub(in crate::decode) const BIN_FILLS: Derivation = Derivation {
 };
 
 /// A `BinSwapped`'s row.
-fn bin_fill(decoded: &Decoded, _: usize, _: Option<&[u8]>) -> Result<Vec<Row>, DeriveError> {
+fn bin_fill(
+    decoded: &Decoded,
+    _: usize,
+    _: Option<&super::super::Sent>,
+) -> Result<Vec<Row>, DeriveError> {
     let bin = bin_index(int(decoded, 0, "binIdx", 256)?, 0, "binIdx")?;
     let deltas = uint(decoded, 1, "binDeltas", 256)?;
     let fees = uint(decoded, 2, "fees", 256)?;

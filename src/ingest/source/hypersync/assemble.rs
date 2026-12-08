@@ -8,7 +8,7 @@ use crate::ingest::source::assemble::{
 use crate::ingest::source::{FetchedBlock, SourceError, inconsistent, malformed};
 use crate::wire::envelope::BlockMeta;
 
-use super::wire::{Quantity, RawBlock, RawLog, RawTransaction, Response, required};
+use super::wire::{RawBlock, RawLog, RawTransaction, Response, required};
 use super::{CONTEXT, Plan};
 
 /// Splits one response into a block per height, from `from` to its `next_block`.
@@ -36,14 +36,26 @@ pub(super) fn assemble(
             format!("answered through {last} for heights {from}..={to}"),
         ));
     }
-    let mut blocks = Vec::new();
-    let mut transactions = Vec::new();
-    let mut logs = Vec::new();
-    for batch in data {
-        blocks.extend(batch.blocks);
-        transactions.extend(batch.transactions);
-        logs.extend(batch.logs);
-    }
+    let (blocks, transactions, logs) = if data.len() == 1 {
+        let mut iter = data.into_iter();
+        match iter.next() {
+            Some(batch) => (batch.blocks, batch.transactions, batch.logs),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        }
+    } else {
+        let block_cap = data.iter().map(|batch| batch.blocks.len()).sum();
+        let tx_cap = data.iter().map(|batch| batch.transactions.len()).sum();
+        let log_cap = data.iter().map(|batch| batch.logs.len()).sum();
+        let mut blocks = Vec::with_capacity(block_cap);
+        let mut transactions = Vec::with_capacity(tx_cap);
+        let mut logs = Vec::with_capacity(log_cap);
+        for batch in data {
+            blocks.extend(batch.blocks);
+            transactions.extend(batch.transactions);
+            logs.extend(batch.logs);
+        }
+        (blocks, transactions, logs)
+    };
     let expected = usize::try_from(next_block - from).unwrap_or(usize::MAX);
     if blocks.len() != expected {
         return Err(malformed(
@@ -56,12 +68,12 @@ pub(super) fn assemble(
     let mut logs = logs.into_iter().peekable();
     let mut fetched = Vec::with_capacity(blocks.len());
     for (height, block) in (from..=last).zip(blocks) {
-        let meta = block.meta()?;
+        let meta = block.meta();
         check_height(CONTEXT, height, meta.height)?;
         let own_transactions = take_block(&mut transactions, meta, |row| {
-            (row.block_number, row.block_hash)
+            (row.block_number.0, row.block_hash)
         })?;
-        let own_logs = take_block(&mut logs, meta, |row| (row.block_number, row.block_hash))?;
+        let own_logs = take_block(&mut logs, meta, |row| (row.block_number.0, row.block_hash))?;
         let events = project(block, meta, own_transactions, own_logs, plan)?.into_events();
         fetched.push(FetchedBlock { meta, events });
     }
@@ -74,12 +86,12 @@ pub(super) fn assemble(
 fn take_block<T>(
     rows: &mut std::iter::Peekable<std::vec::IntoIter<T>>,
     meta: BlockMeta,
-    identity: impl Fn(&T) -> (Quantity, B256),
+    identity: impl Fn(&T) -> (u64, B256),
 ) -> Result<Vec<T>, SourceError> {
     let mut own = Vec::new();
     while let Some(row) = rows.peek() {
         let (number, hash) = identity(row);
-        if number.to_u64("block_number")? != meta.height {
+        if number != meta.height {
             break;
         }
         if hash != meta.hash {
@@ -96,29 +108,6 @@ fn take_block<T>(
     Ok(own)
 }
 
-/// A log row with its two indexes read.
-struct PlacedLog {
-    log_index: u64,
-    transaction_index: u64,
-    row: RawLog,
-}
-
-/// Reads a block's logs' indexes, refusing logs out of `log_index` order.
-fn place_logs(logs: Vec<RawLog>, meta: BlockMeta) -> Result<Vec<PlacedLog>, SourceError> {
-    let placed = logs
-        .into_iter()
-        .map(|row| {
-            Ok(PlacedLog {
-                log_index: row.log_index.to_u64("log_index")?,
-                transaction_index: row.transaction_index.to_u64("transaction_index")?,
-                row,
-            })
-        })
-        .collect::<Result<Vec<_>, SourceError>>()?;
-    check_log_order(CONTEXT, meta.height, placed.iter().map(|log| log.log_index))?;
-    Ok(placed)
-}
-
 /// Checks a block's rows against each other and its header: logs present when the bloom
 /// is set, transactions in index order with no gap, the last one's cumulative gas the
 /// block's, and every log naming a transaction the block has.
@@ -126,14 +115,15 @@ fn check_block(
     block: &RawBlock,
     meta: BlockMeta,
     transactions: &[RawTransaction],
-    placed: &[PlacedLog],
+    logs: &[RawLog],
     plan: Plan,
 ) -> Result<(), SourceError> {
+    check_log_order(CONTEXT, meta.height, logs.iter().map(|log| log.log_index.0))?;
     if plan.reads_logs() {
-        check_logs_present(CONTEXT, meta.height, !placed.is_empty(), &block.logs_bloom)?;
+        check_logs_present(CONTEXT, meta.height, !logs.is_empty(), &block.logs_bloom)?;
     }
     for (position, transaction) in transactions.iter().enumerate() {
-        if transaction.transaction_index.to_u64("transaction_index")? != position as u64 {
+        if transaction.transaction_index.0 != position as u64 {
             return Err(malformed(
                 CONTEXT,
                 format!(
@@ -145,11 +135,10 @@ fn check_block(
     }
     if plan.reads_transactions() {
         let cumulative = match transactions.last() {
-            Some(last) => required(last.cumulative_gas_used, "cumulative_gas_used")?
-                .to_u64("cumulative_gas_used")?,
+            Some(last) => required(last.cumulative_gas_used, "cumulative_gas_used")?.0,
             None => 0,
         };
-        let gas_used = block.gas_used.to_u64("gas_used")?;
+        let gas_used = block.gas_used.0;
         if cumulative != gas_used {
             return Err(inconsistent(
                 CONTEXT,
@@ -161,15 +150,15 @@ fn check_block(
         }
     }
     if plan.reads_transactions()
-        && let Some(log) = placed
+        && let Some(log) = logs
             .iter()
-            .find(|log| log.transaction_index >= transactions.len() as u64)
+            .find(|log| log.transaction_index.0 >= transactions.len() as u64)
     {
         return Err(malformed(
             CONTEXT,
             format!(
                 "a log of block {} names transaction {}, which it does not have",
-                meta.height, log.transaction_index
+                meta.height, log.transaction_index.0
             ),
         ));
     }
@@ -184,8 +173,7 @@ fn project(
     logs: Vec<RawLog>,
     plan: Plan,
 ) -> Result<BlockRows, SourceError> {
-    let placed = place_logs(logs, meta)?;
-    check_block(&block, meta, &transactions, &placed, plan)?;
+    check_block(&block, meta, &transactions, &logs, plan)?;
     let datasets = plan.datasets;
 
     let mut rows = BlockRows::default();
@@ -197,21 +185,22 @@ fn project(
         rows.block = Some(block.into_block(meta, hashes)?);
     }
     if datasets.transactions {
-        let mut placed = placed.into_iter().peekable();
+        let mut logs = logs.into_iter().peekable();
         for (position, transaction) in transactions.into_iter().enumerate() {
             let index = position as u64;
             let mut count = 0;
             let mut own = Vec::new();
-            while let Some(log) = placed.next_if(|log| log.transaction_index == index) {
+            while let Some(log) = logs.next_if(|log| log.transaction_index.0 == index) {
                 count += 1;
                 if datasets.logs {
-                    own.push(log.row.into_log(meta, index, log.log_index)?);
+                    let log_index = log.log_index.0;
+                    own.push(log.into_log(meta, index, log_index)?);
                 }
             }
             rows.transactions
                 .push((transaction.into_transaction(meta, index, count)?, own));
         }
-        if placed.next().is_some() {
+        if logs.next().is_some() {
             return Err(malformed(
                 CONTEXT,
                 format!(
@@ -221,11 +210,11 @@ fn project(
             ));
         }
     } else if datasets.logs {
-        for log in placed {
-            rows.logs.push(
-                log.row
-                    .into_log(meta, log.transaction_index, log.log_index)?,
-            );
+        for log in logs {
+            let transaction_index = log.transaction_index.0;
+            let log_index = log.log_index.0;
+            rows.logs
+                .push(log.into_log(meta, transaction_index, log_index)?);
         }
     }
     Ok(rows)

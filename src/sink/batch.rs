@@ -18,7 +18,6 @@
 //! A store ahead on the canonical chain therefore deletes nothing on a restart, which
 //! matters for a database serving an app: see `sink::resume`.
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -114,6 +113,12 @@ impl Held {
         }
     }
 
+    /// Whether `(height, hash)` is already held by this store so its block-scoped rows can
+    /// be skipped without rendering them.
+    fn is_held(&self, height: u64, hash: B256) -> bool {
+        matches!(self, Self::Settling(held) if held.get(&height) == Some(&hash))
+    }
+
     /// Settles `block`, which ingest is handing: what the store holds at its height, which
     /// is then forgotten. Ingest hands heights in order, so a held height below this one
     /// was passed over and is never handed: it is forgotten too, rather than kept for the
@@ -195,6 +200,11 @@ impl Batch {
         }
         self.held.seal();
         let Event::AcceptedBlock(block) = &envelope.event else {
+            if let Some((height, hash)) = event_block(&envelope.event)
+                && self.held.is_held(height, hash)
+            {
+                return Ok(());
+            }
             return self.buffer(envelope);
         };
         match self.held.arrive(block) {
@@ -268,17 +278,16 @@ impl Batch {
             orphaned.hashes.extend(hashes);
         }
         // Only the rows of tables this store writes are rendered.
-        let (table, typed) = self.schema.tables_for(&envelope.event)?;
-        if let Event::Decoded(decoded) = &envelope.event
-            && typed.is_some_and(|typed| self.schema.writes(typed))
-            && let Some(row) = self.schema.event_row(&envelope.chain, decoded)?
-        {
-            self.keep(row);
-        }
-        if self.schema.writes(table) {
-            let row = self.schema.row(&envelope.chain, &envelope.event)?;
-            self.keep(row);
-        }
+        let Self {
+            schema,
+            block,
+            bytes,
+            ..
+        } = self;
+        schema.push_rows(&envelope.chain, &envelope.event, true, |row| {
+            *bytes += row_size(&row);
+            block.push(row);
+        })?;
         Ok(())
     }
 
@@ -306,17 +315,46 @@ impl Batch {
     /// knows; a staging table's physical order does not promise it.
     #[cfg(any(feature = "duckdb", feature = "postgres"))]
     pub(super) fn by_table(&self) -> HashMap<TableId, Vec<&Row>> {
-        grouped(self.rows().zip(last_copies(self.rows(), self.len())))
+        let mut seen = HashSet::with_capacity(self.len());
+        let mut tables: HashMap<TableId, Vec<&Row>> = HashMap::new();
+        for row in self.rows().rev() {
+            if seen.insert((row.table().id, row.dedupe_key())) {
+                tables.entry(row.table().id).or_default().push(row);
+            }
+        }
+        for rows in tables.values_mut() {
+            rows.reverse();
+        }
+        tables
     }
 
     /// [`by_table`](Self::by_table)'s rows, owned: taken out of the batch, so whoever
     /// writes them can free each as soon as it is written rather than all at the end.
     #[cfg(feature = "delta")]
     pub(super) fn take_tables(&mut self) -> HashMap<TableId, Vec<Row>> {
-        let last = last_copies(self.rows(), self.len());
         let rows = std::mem::take(&mut self.rows);
         let block = std::mem::take(&mut self.block);
-        grouped(rows.into_iter().chain(block).zip(last))
+        let mut tables: HashMap<TableId, Vec<Row>> = HashMap::new();
+        for row in rows.into_iter().chain(block) {
+            tables.entry(row.table().id).or_default().push(row);
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for table_rows in tables.values_mut() {
+            if table_rows.len() <= 1 {
+                continue;
+            }
+            seen.clear();
+            let mut keep = vec![false; table_rows.len()];
+            for (pos, row) in table_rows.iter().enumerate().rev() {
+                if !seen.contains(row.dedupe_key()) {
+                    seen.insert(row.dedupe_key().to_owned());
+                    keep[pos] = true;
+                }
+            }
+            let mut iter = keep.into_iter();
+            table_rows.retain(|_| iter.next().unwrap_or(false));
+        }
+        tables
     }
 
     /// Whether there is nothing to commit. A `reorg` always buffers its own row, so a
@@ -340,36 +378,25 @@ impl Batch {
     }
 }
 
-/// Whether each of the `len` `rows` is the last copy of its `(table, dedupe_key)`, by
-/// position: what both [`Batch::by_table`] and [`Batch::take_tables`] keep.
-fn last_copies<'a>(rows: impl DoubleEndedIterator<Item = &'a Row>, len: usize) -> Vec<bool> {
-    let mut last = vec![false; len];
-    // Sized up front: growing a set of half a million keys rehashes it again and again.
-    let mut seen = HashSet::with_capacity(len);
-    for (position, row) in (0..len).rev().zip(rows.rev()) {
-        last[position] = seen.insert((row.table().id, row.dedupe_key()));
+/// The block identity `(height, hash)` of block-scoped events whose rows belong strictly
+/// to that block and are dropped on [`Arrival::Same`].
+fn event_block(event: &Event) -> Option<(u64, B256)> {
+    match event {
+        Event::Block(block) => Some((block.number, block.hash)),
+        Event::Transaction(tx) => Some((tx.block_number, tx.block_hash)),
+        Event::Log(log) => Some((log.block_number, log.block_hash)),
+        Event::Decoded(decoded) => Some((decoded.block_number, decoded.block_hash)),
+        Event::Contract(contract) => Some((contract.block_number, contract.block_hash)),
+        Event::Derived(derived) => Some((derived.block_number, derived.block_hash)),
+        Event::Handoff(handoff) => Some((handoff.block_number, handoff.block_hash)),
+        Event::AcceptedBlock(_) | Event::Reorg(_) => None,
     }
-    last
 }
 
-/// The `rows` marked to keep, by table, each table's in the order given.
-fn grouped<R: Borrow<Row>>(rows: impl Iterator<Item = (R, bool)>) -> HashMap<TableId, Vec<R>> {
-    let mut tables: HashMap<TableId, Vec<R>> = HashMap::new();
-    for (row, keep) in rows {
-        if keep {
-            tables.entry(row.borrow().table().id).or_default().push(row);
-        }
-    }
-    tables
-}
-
-/// Roughly how many bytes `row` holds in memory: the row with its own copies of the
-/// chain and key, every value's slot, and what each value holds on the heap.
+/// Roughly how many bytes `row` holds in memory: the row, every value's slot, and what
+/// each value holds on the heap.
 fn row_size(row: &Row) -> usize {
-    size_of::<Row>()
-        + row.chain().len()
-        + row.dedupe_key().len()
-        + row.values().iter().map(value_size).sum::<usize>()
+    size_of::<Row>() + row.values().iter().map(value_size).sum::<usize>()
 }
 
 fn value_size(value: &Value) -> usize {
@@ -645,7 +672,11 @@ mod tests {
                 .push(&Envelope::new(ChainId::new("base"), event))
                 .expect("buffered");
         }
-        assert_eq!(batch.len(), 8, "a decoded record is two rows");
+        assert_eq!(
+            batch.len(),
+            1,
+            "held block rows are skipped; only the reorg is buffered"
+        );
         batch
             .push(&Envelope::new(
                 ChainId::new("base"),

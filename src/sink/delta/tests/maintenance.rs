@@ -178,8 +178,8 @@ async fn log_cleanup_keeps_what_a_checkpoint_does_not_replace() {
     };
     assert_eq!(entries(), (0..=checkpoint + 1).collect::<Vec<_>>());
 
-    let mut table = sink.lakes[position].table.clone();
-    let cleaned = maintenance::clean_log("blocks", &mut table, Duration::ZERO)
+    let table = sink.lakes[position].table.clone();
+    let cleaned = maintenance::clean_log("blocks", &table, Duration::ZERO)
         .await
         .expect("cleans");
     assert_eq!(

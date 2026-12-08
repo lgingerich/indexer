@@ -88,6 +88,10 @@ impl EnvelopeSink for AnyStore {
         each!(self, sink => sink.publish(envelope).await)
     }
 
+    async fn publish_shared(&mut self, envelope: Arc<Envelope>) -> Result<(), SinkError> {
+        each!(self, sink => sink.publish_shared(envelope).await)
+    }
+
     async fn flush(&mut self) -> Result<(), SinkError> {
         each!(self, sink => sink.flush().await)
     }

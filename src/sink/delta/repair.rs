@@ -5,12 +5,13 @@
 use std::collections::HashSet;
 
 use alloy_primitives::B256;
-use deltalake::datafusion::prelude::ident;
+use deltalake::arrow::datatypes::DataType as ArrowType;
+use deltalake::datafusion::prelude::{cast, ident};
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use super::expr::{at_or_above, in_texts, of_blocks, texts, texts_of, uint};
+use super::expr::{at_or_above, in_texts, of_blocks, texts, texts_of, uint, uints};
 use super::handoff::handoffs;
 use super::lake::{CONTRACT_STREAMS, STARTUP_STREAMS};
 use super::{CONCURRENT_TABLES, DeltaSink};
@@ -28,9 +29,14 @@ impl DeltaSink {
             .lake(Table::Contract)
             .read_over(CONTRACT_STREAMS, |frame| {
                 // Ordered, so a restore reads the rows the same way every time.
+                let [protocol, name, address, block_hash, block_number, log_index] =
+                    CONTRACT_COLUMNS;
+                let mut columns = texts_of(&[protocol, name, address, block_hash]);
+                columns.push(cast(ident(block_number), ArrowType::UInt64).alias(block_number));
+                columns.push(cast(ident(log_index), ArrowType::UInt64).alias(log_index));
                 frame
                     .sort(vec![ident("dedupe_key").sort(true, false)])?
-                    .select(texts_of(&CONTRACT_COLUMNS))
+                    .select(columns)
             })
             .await?;
         let mut contracts = Vec::new();
@@ -39,8 +45,8 @@ impl DeltaSink {
             let name = texts(batch, 1, "contracts.name")?;
             let address = texts(batch, 2, "contracts.address")?;
             let block_hash = texts(batch, 3, "contracts.block_hash")?;
-            let block_number = texts(batch, 4, "contracts.block_number")?;
-            let log_index = texts(batch, 5, "contracts.log_index")?;
+            let block_number = uints(batch, 4, "contracts.block_number")?;
+            let log_index = uints(batch, 5, "contracts.log_index")?;
             for row in 0..batch.num_rows() {
                 contracts.push(StoredContract {
                     protocol: protocol.value(row).to_owned(),
@@ -50,14 +56,8 @@ impl DeltaSink {
                         "contracts.block_hash",
                         block_hash.value(row),
                     )?,
-                    block_number: InvalidStoredValue::parse(
-                        "contracts.block_number",
-                        block_number.value(row),
-                    )?,
-                    log_index: InvalidStoredValue::parse(
-                        "contracts.log_index",
-                        log_index.value(row),
-                    )?,
+                    block_number: block_number.value(row),
+                    log_index: log_index.value(row),
                 });
             }
         }
@@ -147,8 +147,14 @@ impl DeltaSink {
             .any(|(position, _)| *position == contract_position);
         let deleted = Instant::now();
         let tables = strays.len();
-        for (position, stray) in strays {
-            let lake = &mut self.lakes[position];
+        let stray_by_pos: std::collections::HashMap<usize, Vec<String>> =
+            strays.into_iter().collect();
+        let writer = &self.writer;
+        let mut ops = Vec::with_capacity(stray_by_pos.len());
+        for (position, lake) in self.lakes.iter_mut().enumerate() {
+            let Some(stray) = stray_by_pos.get(&position) else {
+                continue;
+            };
             warn!(
                 table = lake.name(),
                 blocks = stray.len(),
@@ -157,9 +163,13 @@ impl DeltaSink {
             let Some(columns) = lake.block_columns() else {
                 continue;
             };
-            let predicate = of_blocks(columns, &stray, floor, lake.width);
-            lake.delete(&self.writer, predicate).await?;
+            let predicate = of_blocks(columns, stray, floor, lake.width);
+            ops.push(lake.delete(writer, predicate));
         }
+        stream::iter(ops)
+            .buffer_unordered(CONCURRENT_TABLES)
+            .try_collect::<()>()
+            .await?;
         if contracts_repaired {
             contracts = self.contracts().await?;
         }

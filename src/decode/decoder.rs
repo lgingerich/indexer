@@ -48,6 +48,8 @@ pub struct Record {
     /// The catalog entry and event the record decoded as, which its derivations are bound
     /// to.
     pub(crate) event: DecodedAs,
+    /// Whether downstream sinks subscribe to `Event::Decoded` for this event.
+    pub(crate) emit_decoded: bool,
 }
 
 /// The contracts one creation log discovered, not yet in the set.
@@ -237,20 +239,118 @@ impl Decoder {
         let id = self.contracts.get(&log.address)?.entry;
         let entry = &self.catalog.entries[id];
         let decoded = entry.abi.decode_log(log).transpose()?;
-        // The rules' key is the log's own, not the decoded event's, so a log that does not
-        // decode still discovers its children. The zero address is no contract: an event
-        // names it where it has none to name, as a multiplier oracle's passthrough feed
-        // names no token.
-        let named = event_key(log)
+        let contracts = self.discover_contracts(entry, log, decoded.as_ref().ok().map(|e| e.key));
+        let decoded = decoded.map(|event| Record {
+            event: (id, event.key),
+            emit_decoded: event.emit_decoded,
+            decoded: Decoded {
+                name: event.name,
+                address: log.address,
+                protocol: std::sync::Arc::clone(&entry.protocol),
+                contract: std::sync::Arc::clone(&entry.name),
+                event_id: event.id,
+                selector: event.key.0,
+                signature: event.signature,
+                anonymous: false,
+                transaction_hash: log.transaction_hash,
+                transaction_index: log.transaction_index,
+                log_index: log.log_index,
+                indexed: event.indexed,
+                body: event.body,
+                block_number: log.block_number,
+                block_hash: log.block_hash,
+                block_timestamp: log.block_timestamp,
+            },
+        });
+        Some((decoded, Claims { contracts }))
+    }
+
+    /// Decodes `log` with unified invariant-vs-recoverable error handling and consistent
+    /// structured warning fields, still discovering factory children even when an event
+    /// is unsubscribed or fails non-invariant decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the decoder breaks an internal invariant.
+    pub(crate) fn decode_checked(
+        &self,
+        chain: &ChainId,
+        log: &Log,
+        record_metrics: bool,
+    ) -> Result<Option<(Option<Record>, Claims)>, DecodeError> {
+        let Some(id) = self.contracts.get(&log.address).map(|c| c.entry) else {
+            return Ok(None);
+        };
+        let entry = &self.catalog.entries[id];
+        let decoded = entry.abi.decode_log(log).transpose();
+        let known_key = decoded
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().map(|e| e.key));
+        let contracts = self.discover_contracts(entry, log, known_key);
+        let Some(decoded) = decoded else {
+            if contracts.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some((None, Claims { contracts })));
+        };
+        let record = match decoded {
+            Ok(event) => Some(Record {
+                event: (id, event.key),
+                emit_decoded: event.emit_decoded,
+                decoded: Decoded {
+                    name: event.name,
+                    address: log.address,
+                    protocol: std::sync::Arc::clone(&entry.protocol),
+                    contract: std::sync::Arc::clone(&entry.name),
+                    event_id: event.id,
+                    selector: event.key.0,
+                    signature: event.signature,
+                    anonymous: false,
+                    transaction_hash: log.transaction_hash,
+                    transaction_index: log.transaction_index,
+                    log_index: log.log_index,
+                    indexed: event.indexed,
+                    body: event.body,
+                    block_number: log.block_number,
+                    block_hash: log.block_hash,
+                    block_timestamp: log.block_timestamp,
+                },
+            }),
+            Err(error) if error.is_invariant() => return Err(error),
+            Err(error) => {
+                if record_metrics {
+                    crate::metrics::decode_failed();
+                }
+                tracing::warn!(%chain, address = %log.address,
+                    block = log.block_number, block_hash = %log.block_hash,
+                    transaction = %log.transaction_hash, log_index = log.log_index,
+                    event_id = ?self.event_id(log), selector = ?log.topic0,
+                    error = ?error, "log decode failed; preserving raw record");
+                None
+            }
+        };
+        Ok(Some((record, Claims { contracts })))
+    }
+
+    /// Evaluates factory discovery rules on `entry` for `log`, returning only new claims
+    /// that the contract set would record.
+    fn discover_contracts(
+        &self,
+        entry: &super::catalog::Entry,
+        log: &Log,
+        known_key: Option<EventKey>,
+    ) -> Vec<(EntryId, Contract)> {
+        let mut contracts: Vec<(EntryId, Contract)> = Vec::new();
+        if entry.rules.is_empty() {
+            return contracts;
+        }
+        let key = known_key.or_else(|| event_key(log));
+        let named = key
             .and_then(|key| entry.rules.get(&key))
             .into_iter()
             .flatten()
             .filter_map(|rule| Some((rule.child, rule.slot.read(log)?)))
             .filter(|(_, address)| !address.is_zero());
-        // Only a claim the set would record is published: one naming a seed, or an
-        // address already registered as another contract, or named twice by this log,
-        // would be a row restoring nothing, or a second row under one key.
-        let mut contracts: Vec<(EntryId, Contract)> = Vec::new();
         for (child, address) in named {
             let claimed = contracts
                 .iter()
@@ -267,8 +367,8 @@ impl Decoder {
             if recorded {
                 let child_entry = &self.catalog.entries[child];
                 let contract = Contract {
-                    protocol: child_entry.protocol.clone(),
-                    name: child_entry.name.clone(),
+                    protocol: child_entry.protocol.to_string(),
+                    name: child_entry.name.to_string(),
                     address,
                     factory_address: log.address,
                     transaction_hash: log.transaction_hash,
@@ -281,28 +381,7 @@ impl Decoder {
                 contracts.push((child, contract));
             }
         }
-        let decoded = decoded.map(|event| Record {
-            event: (id, event.key),
-            decoded: Decoded {
-                name: event.name,
-                address: log.address,
-                protocol: entry.protocol.clone(),
-                contract: entry.name.clone(),
-                event_id: event.id,
-                selector: event.key.0,
-                signature: event.signature,
-                anonymous: false,
-                transaction_hash: log.transaction_hash,
-                transaction_index: log.transaction_index,
-                log_index: log.log_index,
-                indexed: event.indexed,
-                body: event.body,
-                block_number: log.block_number,
-                block_hash: log.block_hash,
-                block_timestamp: log.block_timestamp,
-            },
-        });
-        Some((decoded, Claims { contracts }))
+        contracts
     }
 
     /// Adds the contracts a decoded log discovered, once they are published, returning
@@ -549,7 +628,10 @@ mod tests {
         let (outcome, created) =
             publish(&mut decoder, &pool_created(pool, B256::with_last_byte(1)))
                 .expect("the factory is a seed");
-        assert_eq!(outcome.expect("decodes").decoded.name, "PoolCreated");
+        assert_eq!(
+            outcome.expect("decodes").decoded.name.as_ref(),
+            "PoolCreated"
+        );
         let [contract] = &created[..] else {
             panic!("one child");
         };
@@ -566,7 +648,7 @@ mod tests {
         let (swap_outcome, claims) = decoder.decode(&swap(pool)).expect("now known");
         let record = swap_outcome.expect("decodes").decoded;
         assert_eq!(
-            (record.name.as_str(), record.protocol.as_str()),
+            (record.name.as_ref(), record.protocol.as_ref()),
             ("Swap", "uniswap_v3")
         );
         assert_eq!(claims.contracts().len(), 0);

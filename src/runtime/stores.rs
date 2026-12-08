@@ -94,7 +94,7 @@ impl<B: BlockSource + 'static> Pipeline<B> {
             source,
             start_block,
             stop_block,
-            catalog,
+            mut catalog,
             undo_window,
             schema,
             #[cfg(feature = "delta")]
@@ -107,6 +107,11 @@ impl<B: BlockSource + 'static> Pipeline<B> {
             () = stop.wait() => return Ok(()),
             resumed = sink::resume::resume(stores, undo_window) => resumed?,
         };
+        let subscribed: std::collections::HashSet<_> = stores
+            .iter()
+            .flat_map(|store| store.tables.iter().copied())
+            .collect();
+        catalog.retain_subscribed(&subscribed);
         let decoder = restore(catalog, &chain, resumed.contracts);
         let ledger = ledger(&chain, resumed.ledger);
 

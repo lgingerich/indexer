@@ -1,5 +1,8 @@
 //! A row's values, and how each Rust field type becomes one.
 
+#[cfg(any(feature = "delta", feature = "duckdb"))]
+use std::fmt::Write as _;
+
 use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, U256};
 use alloy_rpc_types_eth::AccessList;
 
@@ -52,6 +55,16 @@ impl Value {
     /// fallback document that would claim a value the row does not have.
     pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
         serde_json::to_string(value).map(Self::Document)
+    }
+
+    /// Formats a signed 256-bit integer as canonical decimal text into `out`, normalizing
+    /// negative zero to `"0"`.
+    #[cfg(any(feature = "delta", feature = "duckdb"))]
+    pub(crate) fn write_bigint(negative: bool, magnitude: U256, out: &mut String) {
+        if negative && !magnitude.is_zero() {
+            out.push('-');
+        }
+        let _ = write!(out, "{magnitude}");
     }
 }
 
@@ -144,6 +157,13 @@ impl Cell for String {
     const TYPE: ColumnType = ColumnType::Text;
     fn value(&self) -> Result<Value, serde_json::Error> {
         Ok(Value::Text(self.clone()))
+    }
+}
+
+impl Cell for std::sync::Arc<str> {
+    const TYPE: ColumnType = ColumnType::Text;
+    fn value(&self) -> Result<Value, serde_json::Error> {
+        Ok(Value::Text(self.to_string()))
     }
 }
 

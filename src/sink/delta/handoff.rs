@@ -19,13 +19,12 @@ use std::time::Duration;
 use alloy_primitives::Address;
 use deltalake::arrow::datatypes::DataType as ArrowType;
 use deltalake::datafusion::prelude::{cast, ident};
-use deltalake::parquet::basic::{Compression, ZstdLevel};
 use deltalake::parquet::file::properties::WriterProperties;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{info, warn};
 
 use super::expr::{seconds, texts, texts_of, uints};
-use super::lake::{CONCURRENT_CHECKPOINTS, Lake};
+use super::lake::{CONCURRENT_CHECKPOINTS, Lake, zstd_writer};
 use super::lock::LeaseWatch;
 use super::open::{Missing, Storage, open_existing, open_table};
 use super::settings::DeltaSettings;
@@ -89,9 +88,7 @@ impl HandoffQueue {
     fn of(lake: Lake) -> Self {
         Self {
             lake,
-            writer: WriterProperties::builder()
-                .set_compression(Compression::ZSTD(ZstdLevel::default()))
-                .build(),
+            writer: zstd_writer(),
         }
     }
 
@@ -108,12 +105,19 @@ impl HandoffQueue {
         chain: &ChainId,
         contracts: &[Contract],
     ) -> Result<usize, StoreError> {
-        let held: HashSet<String> = self
-            .read()
-            .await?
-            .iter()
-            .map(Contract::dedupe_key)
-            .collect();
+        let batches = self
+            .lake
+            .read(|frame| frame.select(texts_of(&["dedupe_key"])))
+            .await?;
+        let mut held = HashSet::new();
+        for batch in &batches {
+            held.extend(
+                texts(batch, 0, "_backfill_contracts.dedupe_key")?
+                    .iter()
+                    .flatten()
+                    .map(str::to_owned),
+            );
+        }
         let rows = contracts
             .iter()
             .filter(|contract| !held.contains(&contract.dedupe_key()))
@@ -122,7 +126,7 @@ impl HandoffQueue {
         if rows.is_empty() {
             return Ok(0);
         }
-        let batch = self.lake.record_batch(&rows.iter().collect::<Vec<_>>())?;
+        let batch = self.lake.record_batch(&rows)?;
         // Not `committed`: a backfill starts no checkpoints.
         self.lake.table = self.lake.append(&self.writer, vec![batch]).await?;
         Ok(rows.len())
@@ -208,6 +212,64 @@ impl HandoffQueue {
             .await
             .map_err(StoreError::engine(Operation::Read, Some(TABLE)))?;
         Ok(self.lake.table.version() != before)
+    }
+}
+
+/// Reusable reader for `handoffs` that keeps one object-store client and Delta table
+/// handle across polls, re-reading only when the table's version advances.
+#[derive(Debug)]
+pub(crate) struct RecordedHandoffs {
+    storage: Storage,
+    uri: String,
+    def: Arc<crate::sink::table::TableDef>,
+    lake: Option<Lake>,
+    cached_version: Option<u64>,
+    cached: Vec<Handoff>,
+}
+
+impl RecordedHandoffs {
+    /// Creates a watcher for `<uri>/<chain>/handoffs` without opening the table yet.
+    pub(crate) fn new(
+        uri: &str,
+        storage: &BTreeMap<String, Secret>,
+        schema: &Schema,
+        chain: &str,
+    ) -> Result<Self, StoreError> {
+        let root = uri.trim_end_matches('/');
+        let storage = Storage::new(root, storage)?;
+        let def = Arc::clone(schema.dataset(Table::Handoff));
+        let table_uri = format!("{root}/{chain}/{}", def.name);
+        Ok(Self {
+            storage,
+            uri: table_uri,
+            def,
+            lake: None,
+            cached_version: None,
+            cached: Vec::new(),
+        })
+    }
+
+    /// Refreshes the table state and returns the recorded handoffs, skipping Parquet reads
+    /// when the table version has not changed.
+    pub(crate) async fn poll(&mut self) -> Result<&[Handoff], StoreError> {
+        if let Some(lake) = &mut self.lake {
+            lake.table
+                .update_state()
+                .await
+                .map_err(StoreError::engine(Operation::Read, Some(lake.name())))?;
+            let version = lake.table.version();
+            if version != self.cached_version {
+                self.cached = handoffs(lake).await?;
+                self.cached_version = version;
+            }
+        } else if let Some(lake) = open_existing(&self.storage, self.uri.clone(), &self.def).await?
+        {
+            let version = lake.table.version();
+            self.cached = handoffs(&lake).await?;
+            self.cached_version = version;
+            self.lake = Some(lake);
+        }
+        Ok(&self.cached)
     }
 }
 

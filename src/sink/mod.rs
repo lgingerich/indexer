@@ -122,6 +122,22 @@ pub trait EnvelopeSink: Send {
     fn publish(&mut self, envelope: Envelope)
     -> impl Future<Output = Result<(), SinkError>> + Send;
 
+    /// Accepts a shared envelope without deep-cloning it across multi-sink fan-out.
+    ///
+    /// Sinks that only borrow the envelope (stores, stdout) or forward it through a
+    /// channel override this to avoid cloning; the default unwraps or clones into
+    /// [`publish`](Self::publish).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the envelope cannot be accepted.
+    fn publish_shared(
+        &mut self,
+        envelope: std::sync::Arc<Envelope>,
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        self.publish(std::sync::Arc::unwrap_or_clone(envelope))
+    }
+
     /// Ends the batch: hands everything published since the last flush onward, as one.
     ///
     /// # Errors
@@ -350,7 +366,7 @@ pub(crate) mod fixtures {
             .add_derived("test_rows", &[("amount", ColumnType::BigInt)], &[])
             .expect("a new table");
         let row = Derived {
-            table: "test_rows".to_owned(),
+            table: "test_rows".into(),
             address: Address::repeat_byte(0xd0),
             transaction_hash: TxHash::repeat_byte(0x11),
             transaction_index: 0,
@@ -359,7 +375,7 @@ pub(crate) mod fixtures {
             transaction_from_address: Some(Address::repeat_byte(0xf0)),
             transaction_to_address: None,
             fields: vec![DerivedField {
-                name: "amount".to_owned(),
+                name: "amount".into(),
                 value: TypedValue::Int {
                     value: I256::try_from(i128::MIN).expect("fits"),
                     bits: 128,

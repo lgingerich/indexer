@@ -82,6 +82,14 @@ impl UndoRing {
         {
             return Some(floor);
         }
+        let first = self.entries.front()?.height;
+        let offset = height.checked_sub(first)?;
+        if let Ok(index) = usize::try_from(offset)
+            && let Some(&meta) = self.entries.get(index)
+            && meta.height == height
+        {
+            return Some(meta);
+        }
         self.entries
             .iter()
             .rev()
@@ -124,7 +132,12 @@ impl UndoRing {
     /// a whole window rewound to its oldest entry holds nothing, as before its first
     /// block.
     pub(super) fn rewind(&mut self, from: u64) {
-        self.entries.retain(|meta| meta.height < from);
+        while self.entries.back().is_some_and(|meta| meta.height >= from) {
+            self.entries.pop_back();
+        }
+        if self.entries.iter().any(|meta| meta.height >= from) {
+            self.entries.retain(|meta| meta.height < from);
+        }
     }
 
     /// Appends an accepted identity, sliding the window: the oldest tail entry

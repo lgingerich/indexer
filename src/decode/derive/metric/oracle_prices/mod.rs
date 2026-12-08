@@ -56,17 +56,25 @@ const SPREAD_SCALE: u64 = 1_000_000;
 const MAX_SPREAD: u16 = 65_534;
 
 /// What an oracle stores for one feed.
-struct Stored {
+#[derive(Debug, Clone, Copy)]
+pub(in crate::decode::derive) struct Stored {
     price: u64,
     spread0: u16,
     timestamp_ms: u64,
+}
+
+/// Parses every Pyth Lazer feed from `input` once for per-transaction caching.
+pub(in crate::decode::derive) fn parse_all_lazer(
+    input: &[u8],
+) -> std::collections::HashMap<u32, Stored> {
+    lazer::parse_all(input)
 }
 
 /// A `FeedUpdated`'s row.
 fn oracle_price(
     decoded: &Decoded,
     _: usize,
-    input: Option<&[u8]>,
+    sent: Option<&super::super::Sent>,
 ) -> Result<Vec<Row>, DeriveError> {
     let id: [u8; 32] =
         fixed_bytes(decoded, 0, "feedId", 32)?
@@ -76,14 +84,14 @@ fn oracle_price(
                 name: "feedId",
                 expected: "fixed bytes of its declared size",
             })?;
-    let input = input.ok_or(DeriveError::Input {
+    let sent = sent.ok_or(DeriveError::Input {
         reason: "was not fetched",
     })?;
     let stored = match lazer_feed(&id) {
-        Some(feed) => lazer::stored(input, feed).ok_or(DeriveError::Input {
+        Some(feed) => sent.lazer_stored(feed).ok_or(DeriveError::Input {
             reason: "holds no Pyth Lazer update the oracle stores for the feed",
         })?,
-        None => data_streams::stored(input, &id).ok_or(DeriveError::Input {
+        None => data_streams::stored(&sent.input, &id).ok_or(DeriveError::Input {
             reason: "holds no Chainlink Data Streams report the oracle stores for the feed",
         })?,
     };
@@ -126,7 +134,15 @@ mod tests {
         b256!("0x00036cb94fa3facfcd023e7045fb47a589ed8041fd9a81bf1aae7c8ede91cf58");
 
     fn row(feed: B256, input: Option<&[u8]>) -> Result<Vec<TypedValue>, DeriveError> {
-        let rows = (ORACLE_PRICES.derive)(&feed_updated(feed), 0, input)?;
+        let sent = input.map(|bytes| {
+            crate::decode::derive::Sent::new(
+                B256::ZERO,
+                alloy_primitives::Address::ZERO,
+                None,
+                Bytes::copy_from_slice(bytes),
+            )
+        });
+        let rows = (ORACLE_PRICES.derive)(&feed_updated(feed), 0, sent.as_ref())?;
         assert!(rows.len() <= 1);
         Ok(rows.into_iter().flatten().map(|(_, value)| value).collect())
     }

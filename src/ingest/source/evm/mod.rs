@@ -44,6 +44,7 @@ mod testing;
 
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::AtomicBool;
 
 use alloy_network::AnyNetwork;
 use alloy_provider::{Provider, RootProvider, WsConnect};
@@ -92,6 +93,9 @@ pub struct EvmSource<C = WsConnect> {
     span: Span,
     concurrency: NonZeroUsize,
     finality_depth: NonZeroU64,
+    /// Set once the node answers `eth_getBlockReceipts` with `METHOD_NOT_FOUND` (-32601),
+    /// so subsequent blocks skip the failed RPC call.
+    block_receipts_unsupported: AtomicBool,
 }
 
 impl<C> EvmSource<C> {
@@ -119,6 +123,7 @@ impl<C> EvmSource<C> {
             span: Span::new(),
             concurrency,
             finality_depth,
+            block_receipts_unsupported: AtomicBool::new(false),
         }
     }
 }
@@ -202,7 +207,7 @@ impl<C: PubSubConnect + Clone> BlockSource for EvmSource<C> {
             if !logs.is_empty() {
                 return Ok(FetchedBlock {
                     meta: *meta,
-                    events: project(*meta, None, None, Some(&logs), self.plan)?,
+                    events: project(*meta, None, None, None, Some(&logs), self.plan)?,
                 });
             }
         }
@@ -224,7 +229,7 @@ impl<C: PubSubConnect + Clone> BlockSource for EvmSource<C> {
         let meta = BlockMeta::from(&block);
         Ok(FetchedBlock {
             meta,
-            events: project(meta, Some(&block), Some(&receipts), None, self.plan)?,
+            events: project(meta, Some(block), None, Some(receipts), None, self.plan)?,
         })
     }
 

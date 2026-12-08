@@ -5,9 +5,9 @@
 //! that range is unreadable.
 
 mod bin_fills;
-mod compressed_oracle_prices;
+pub(super) mod compressed_oracle_prices;
 mod liquidity;
-mod oracle_prices;
+pub(super) mod oracle_prices;
 mod pool_bins;
 mod swaps;
 
@@ -104,12 +104,12 @@ mod tests {
             } else {
                 pyth_lazer_update()
             };
-            let sent = Some(Sent {
-                hash: TxHash::ZERO,
-                from: Address::repeat_byte(0xf0),
-                to: Some(Address::repeat_byte(0xf1)),
-                input: input.into(),
-            });
+            let sent = Some(Sent::new(
+                TxHash::ZERO,
+                Address::repeat_byte(0xf0),
+                Some(Address::repeat_byte(0xf1)),
+                input.into(),
+            ));
             // Through the catalog's bindings, as the sink runs them.
             let entry = catalog
                 .entry(derivation.protocol, derivation.contract)
@@ -121,7 +121,7 @@ mod tests {
                 .expect("derives");
             assert_eq!(rows.len(), expected, "{}", derivation.table);
             for (row, number) in rows.iter().zip(0..) {
-                assert_eq!((row.table.as_str(), row.row), (derivation.table, number));
+                assert_eq!((row.table.as_ref(), row.row), (derivation.table, number));
                 catalog.schema().derived_row(&chain, row).expect("a row");
             }
         }
@@ -138,7 +138,7 @@ mod tests {
         for (removed, direction) in [(false, "add"), (true, "remove")] {
             let mut decoded = liquidity(removed, &[(0, 1, 1, 1)]);
             let event = (decoded.selector, 3);
-            decoded.name = "renamed".to_owned();
+            decoded.name = "renamed".into();
             let rows = catalog
                 .derivations
                 .rows(&ChainId::new("robinhood"), (pool, event), &decoded, None)

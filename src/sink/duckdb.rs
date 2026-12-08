@@ -304,10 +304,11 @@ impl ToSql for Value {
             Self::BigInt {
                 negative,
                 magnitude,
-            } => ToSqlOutput::Owned(Duck::Text(format!(
-                "{}{magnitude}",
-                if *negative { "-" } else { "" }
-            ))),
+            } => {
+                let mut text = String::new();
+                Self::write_bigint(*negative, *magnitude, &mut text);
+                ToSqlOutput::Owned(Duck::Text(text))
+            }
             Self::Text(text) | Self::Document(text) => {
                 ToSqlOutput::Borrowed(ValueRef::Text(text.as_bytes()))
             }
@@ -343,12 +344,7 @@ fn list_literal(values: &[Value], out: &mut String) {
             Value::BigInt {
                 negative,
                 magnitude,
-            } => {
-                if *negative {
-                    out.push('-');
-                }
-                out.push_str(&magnitude.to_string());
-            }
+            } => Value::write_bigint(*negative, *magnitude, out),
             Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
             Value::Text(text) | Value::Document(text) => {
                 out.push('"');

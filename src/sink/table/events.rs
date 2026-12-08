@@ -94,9 +94,17 @@ impl Schema {
             .into_iter()
             .zip(params)
             .map(|(column, param)| Column::new(column, param.kind, param.nullable));
-        let table = self.add_log_table(TableId::Event(self.events.len()), name, own, indexes)?;
-        self.events
-            .insert((protocol.to_owned(), contract.to_owned(), event_id), table);
+        let table = self.add_log_table(TableId::Event(self.event_count), name, own, indexes)?;
+        self.event_count += 1;
+        let bucket = self.events.entry(event_id).or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|((p, c), _)| p == protocol && c == contract)
+        {
+            existing.1 = table;
+        } else {
+            bucket.push(((protocol.to_owned(), contract.to_owned()), table));
+        }
         Ok(())
     }
 
@@ -183,31 +191,72 @@ impl Schema {
         let Some(table) = self.event_table(decoded) else {
             return Ok(None);
         };
-        let mut arguments: Vec<&DecodedArg> = decoded.indexed.iter().chain(&decoded.body).collect();
-        arguments.sort_by_key(|argument| argument.position);
-        let mut values = log_values(
+        Self::event_row_for(table, chain, decoded).map(Some)
+    }
+
+    /// Renders `decoded` into `table` directly without repeating the event table lookup.
+    pub(crate) fn event_row_for(
+        table: &Arc<TableDef>,
+        chain: &ChainId,
+        decoded: &Decoded,
+    ) -> Result<Row, TableError> {
+        let mut values = Vec::with_capacity(table.columns.len());
+        push_log_values(
+            &mut values,
             decoded.address,
             decoded.transaction_hash,
             decoded.transaction_index,
             decoded.log_index,
         );
-        for (argument, column) in arguments
-            .iter()
-            .zip(table.columns.iter().skip(LEADING.len()))
-        {
-            values.push(
-                cell(column.kind, argument).map_err(|source| TableError::Json {
-                    table: table.name.clone(),
-                    source,
-                })?,
-            );
+        let arg_cols = table.columns.iter().skip(LEADING.len());
+        let sorted = |args: &[DecodedArg]| {
+            args.windows(2)
+                .all(|pair| pair[0].position <= pair[1].position)
+        };
+        if sorted(&decoded.indexed) && sorted(&decoded.body) {
+            let (mut i, mut b) = (0, 0);
+            for column in arg_cols {
+                let argument = match (decoded.indexed.get(i), decoded.body.get(b)) {
+                    (Some(idx), Some(bod)) if idx.position <= bod.position => {
+                        i += 1;
+                        idx
+                    }
+                    (_, Some(bod)) => {
+                        b += 1;
+                        bod
+                    }
+                    (Some(idx), None) => {
+                        i += 1;
+                        idx
+                    }
+                    (None, None) => break,
+                };
+                values.push(
+                    cell(column.kind, argument).map_err(|source| TableError::Json {
+                        table: table.name.clone(),
+                        source,
+                    })?,
+                );
+            }
+        } else {
+            let mut arguments: Vec<&DecodedArg> =
+                decoded.indexed.iter().chain(&decoded.body).collect();
+            arguments.sort_by_key(|argument| argument.position);
+            for (argument, column) in arguments.iter().zip(arg_cols) {
+                values.push(
+                    cell(column.kind, argument).map_err(|source| TableError::Json {
+                        table: table.name.clone(),
+                        source,
+                    })?,
+                );
+            }
         }
         values.extend(block_values(
             decoded.block_number,
             decoded.block_hash,
             decoded.block_timestamp,
         ));
-        Row::new(table, values, chain.as_str(), decoded.dedupe_key()).map(Some)
+        Row::new(table, values, chain.as_str(), decoded.dedupe_key())
     }
 
     /// A derived record's row in its table, whether or not that table is written.
@@ -223,9 +272,20 @@ impl Schema {
         let table = self
             .derived_table(&derived.table)
             .ok_or_else(|| TableError::UnknownTable {
-                table: derived.table.clone(),
+                table: derived.table.to_string(),
             })?;
-        let mut values = log_values(
+        Self::derived_row_for(table, chain, derived)
+    }
+
+    /// Renders `derived` into `table` directly without repeating the derived table lookup.
+    pub(crate) fn derived_row_for(
+        table: &Arc<TableDef>,
+        chain: &ChainId,
+        derived: &Derived,
+    ) -> Result<Row, TableError> {
+        let mut values = Vec::with_capacity(table.columns.len());
+        push_log_values(
+            &mut values,
             derived.address,
             derived.transaction_hash,
             derived.transaction_index,
@@ -264,19 +324,20 @@ impl Schema {
     }
 }
 
-/// The log's values, which lead every log-anchored row.
-fn log_values(
+/// Pushes the log's values, which lead every log-anchored row, into `values`.
+fn push_log_values(
+    values: &mut Vec<Value>,
     address: Address,
     transaction_hash: TxHash,
     transaction_index: u64,
     log_index: u64,
-) -> Vec<Value> {
-    vec![
+) {
+    values.extend([
         hex(address),
         hex(transaction_hash),
         Value::Uint(transaction_index),
         Value::Uint(log_index),
-    ]
+    ]);
 }
 
 /// The block's values, which follow a log-anchored row's own.
@@ -476,12 +537,12 @@ mod tests {
     fn decoded() -> Decoded {
         Decoded {
             event_id: hash(0x08),
-            name: "E".to_owned(),
+            name: "E".into(),
             address: Address::from([0xd0; 20]),
-            protocol: "p".to_owned(),
-            contract: "C".to_owned(),
+            protocol: "p".into(),
+            contract: "C".into(),
             selector: hash(0x07),
-            signature: "E()".to_owned(),
+            signature: "E()".into(),
             anonymous: false,
             transaction_hash: TxHash::from([0x11; 32]),
             transaction_index: 3,
@@ -497,11 +558,11 @@ mod tests {
     fn arg(position: usize, name: &str, value: TypedValue) -> DecodedArg {
         DecodedArg {
             position,
-            name: name.to_owned(),
-            abi_type: AbiType {
+            name: name.into(),
+            abi_type: std::sync::Arc::new(AbiType {
                 kind: String::new(),
                 components: Vec::new(),
-            },
+            }),
             value,
         }
     }
@@ -544,8 +605,8 @@ mod tests {
         .expect("the ABI parses");
         DecodedArg {
             position: 6,
-            name: param.name.clone(),
-            abi_type: abi_type(&param.ty, &param.components),
+            name: param.name.as_str().into(),
+            abi_type: std::sync::Arc::new(abi_type(&param.ty, &param.components)),
             value: TypedValue::Array {
                 value: vec![TypedValue::Tuple {
                     value: vec![
@@ -658,8 +719,8 @@ mod tests {
         let id = hash(0x09);
         let decoded = Decoded {
             event_id: id,
-            protocol: "p".to_owned(),
-            contract: "C".to_owned(),
+            protocol: "p".into(),
+            contract: "C".into(),
             indexed: vec![arg(
                 3,
                 "blockHash",
@@ -745,7 +806,7 @@ mod tests {
         );
 
         let other = Decoded {
-            contract: "Other".to_owned(),
+            contract: "Other".into(),
             ..decoded
         };
         assert!(
@@ -774,14 +835,14 @@ mod tests {
 
     fn field(name: &str, value: TypedValue) -> DerivedField {
         DerivedField {
-            name: name.to_owned(),
+            name: name.to_owned().into(),
             value,
         }
     }
 
     fn derived(fields: Vec<DerivedField>) -> Derived {
         Derived {
-            table: "p_rows".to_owned(),
+            table: "p_rows".into(),
             address: Address::from([0xd0; 20]),
             transaction_hash: TxHash::from([0x11; 32]),
             transaction_index: 3,
@@ -887,7 +948,7 @@ mod tests {
             )
             .expect("a new table");
         let record = |small: U256, signed: I256| Derived {
-            table: "p_ints".to_owned(),
+            table: "p_ints".into(),
             ..derived(vec![
                 field(
                     "small",
@@ -986,7 +1047,7 @@ mod tests {
             (
                 "an unknown table",
                 Derived {
-                    table: "p_other".to_owned(),
+                    table: "p_other".into(),
                     ..derived(fields())
                 },
                 "no derived table is named p_other".to_owned(),

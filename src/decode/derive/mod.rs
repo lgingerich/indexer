@@ -56,6 +56,9 @@
 pub(super) mod metric;
 mod value;
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use alloy_primitives::{Address, Bytes, TxHash};
 use tracing::warn;
 
@@ -97,9 +100,9 @@ pub(super) struct Derivation {
     /// table has by block.
     pub(super) indexes: &'static [&'static [&'static str]],
     /// One record's rows, given the index in `signatures` of the event it decoded as and
-    /// its transaction's input, `None` when the transaction was not fetched. A record may
+    /// its transaction (`Sent`), `None` when the transaction was not fetched. A record may
     /// derive none.
-    pub(super) derive: fn(&Decoded, usize, Option<&[u8]>) -> Result<Vec<Row>, DeriveError>,
+    pub(super) derive: fn(&Decoded, usize, Option<&Sent>) -> Result<Vec<Row>, DeriveError>,
 }
 
 /// One derived row: each of its table's columns, by name, with its value.
@@ -121,7 +124,7 @@ impl Derivation {
         signature: usize,
         sent: Option<&Sent>,
     ) -> Result<Vec<Derived>, DeriveError> {
-        (self.derive)(decoded, signature, sent.map(|sent| sent.input.as_ref()))?
+        (self.derive)(decoded, signature, sent)?
             .into_iter()
             .zip(0..)
             .map(|(values, row)| {
@@ -133,7 +136,7 @@ impl Derivation {
                     });
                 }
                 Ok(Derived {
-                    table: self.table.to_owned(),
+                    table: std::borrow::Cow::Borrowed(self.table),
                     address: decoded.address,
                     transaction_hash: decoded.transaction_hash,
                     transaction_index: decoded.transaction_index,
@@ -144,7 +147,7 @@ impl Derivation {
                     fields: values
                         .into_iter()
                         .map(|(name, value)| DerivedField {
-                            name: name.to_owned(),
+                            name: std::borrow::Cow::Borrowed(name),
                             value,
                         })
                         .collect(),
@@ -206,24 +209,55 @@ pub(crate) struct Sent {
     pub(crate) to: Option<Address>,
     /// Its calldata.
     pub(crate) input: Bytes,
+    /// Cached Pyth Lazer feeds parsed from `input` on first lookup in this transaction.
+    lazer: OnceLock<HashMap<u32, metric::oracle_prices::Stored>>,
+    /// Cached `CompressedOracle` newest slot words parsed from `input` on first lookup.
+    compressed: OnceLock<HashMap<u8, ([u8; 32], u64)>>,
+}
+
+impl Sent {
+    /// Constructs a `Sent` transaction with empty lazy calldata caches.
+    #[must_use]
+    pub(crate) const fn new(
+        hash: TxHash,
+        from: Address,
+        to: Option<Address>,
+        input: Bytes,
+    ) -> Self {
+        Self {
+            hash,
+            from,
+            to,
+            input,
+            lazer: OnceLock::new(),
+            compressed: OnceLock::new(),
+        }
+    }
+
+    /// Looks up a Pyth Lazer feed in this transaction's calldata, parsing all payloads at
+    /// most once per transaction.
+    fn lazer_stored(&self, feed: u32) -> Option<metric::oracle_prices::Stored> {
+        self.lazer
+            .get_or_init(|| metric::oracle_prices::parse_all_lazer(&self.input))
+            .get(&feed)
+            .copied()
+    }
+
+    /// Looks up the newest `CompressedOracle` word for `slot` in this transaction's
+    /// calldata, scanning the slot words at most once per transaction.
+    fn compressed_slot(&self, slot: u8) -> Option<([u8; 32], u64)> {
+        self.compressed
+            .get_or_init(|| metric::compressed_oracle_prices::index_slots(&self.input))
+            .get(&slot)
+            .copied()
+    }
 }
 
 /// The derivations a catalog declares, each bound at load to the catalog entry and the
-/// events it reads, so a decoded record finds its derivations by the event it decoded
-/// as rather than by comparing names.
+/// events it reads, so a decoded record finds its derivations in O(1) by `(EntryId, EventKey)`.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Derivations {
-    bound: Vec<Bound>,
-}
-
-/// One derivation, bound to one event of one catalog entry.
-#[derive(Debug, Clone, Copy)]
-struct Bound {
-    entry: EntryId,
-    event: EventKey,
-    /// The event's index in the derivation's `signatures`.
-    signature: usize,
-    derivation: Derivation,
+    bound: HashMap<(EntryId, EventKey), Vec<(usize, Derivation)>>,
 }
 
 impl Derivations {
@@ -231,6 +265,19 @@ impl Derivations {
     #[cfg(feature = "delta")]
     pub(super) fn is_empty(&self) -> bool {
         self.bound.is_empty()
+    }
+
+    /// Prunes derivations whose table does not satisfy `keep`.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.bound.retain(|_, entries| {
+            entries.retain(|(_, derivation)| keep(derivation.table));
+            !entries.is_empty()
+        });
+    }
+
+    /// Whether any derivation is bound to `(entry, event)`.
+    pub(super) fn has(&self, entry: EntryId, event: EventKey) -> bool {
+        self.bound.contains_key(&(entry, event))
     }
 
     /// Runs `derivation` on every record of `entry` decoded as one of `events`, each the
@@ -241,13 +288,12 @@ impl Derivations {
         entry: EntryId,
         events: impl IntoIterator<Item = (usize, EventKey)>,
     ) {
-        self.bound
-            .extend(events.into_iter().map(|(signature, event)| Bound {
-                entry,
-                event,
-                signature,
-                derivation,
-            }));
+        for (signature, event) in events {
+            self.bound
+                .entry((entry, event))
+                .or_default()
+                .push((signature, derivation));
+        }
     }
 
     /// The rows `decoded`, a record of `entry` decoded as `event`, derives from every
@@ -264,21 +310,16 @@ impl Derivations {
     pub(super) fn rows(
         &self,
         chain: &ChainId,
-        (entry, event): (EntryId, EventKey),
+        key: (EntryId, EventKey),
         decoded: &Decoded,
         sent: Option<&Sent>,
     ) -> Result<Vec<Derived>, DeriveError> {
+        let Some(entries) = self.bound.get(&key) else {
+            return Ok(Vec::new());
+        };
         let mut derived = Vec::new();
-        for Bound {
-            derivation,
-            signature,
-            ..
-        } in self
-            .bound
-            .iter()
-            .filter(|bound| bound.entry == entry && bound.event == event)
-        {
-            match derivation.rows(decoded, *signature, sent) {
+        for &(signature, derivation) in entries {
+            match derivation.rows(decoded, signature, sent) {
                 Ok(rows) => derived.extend(rows),
                 Err(error @ DeriveError::Columns { .. }) => return Err(error),
                 Err(error @ (DeriveError::Argument { .. } | DeriveError::Input { .. })) => {
@@ -380,9 +421,9 @@ mod tests {
         fn short(
             decoded: &Decoded,
             signature: usize,
-            input: Option<&[u8]>,
+            sent: Option<&super::Sent>,
         ) -> Result<Vec<Row>, DeriveError> {
-            let mut rows = (SWAPS.derive)(decoded, signature, input)?;
+            let mut rows = (SWAPS.derive)(decoded, signature, sent)?;
             for row in &mut rows {
                 row.pop();
             }
@@ -391,9 +432,9 @@ mod tests {
         fn swapped(
             decoded: &Decoded,
             signature: usize,
-            input: Option<&[u8]>,
+            sent: Option<&super::Sent>,
         ) -> Result<Vec<Row>, DeriveError> {
-            let mut rows = (SWAPS.derive)(decoded, signature, input)?;
+            let mut rows = (SWAPS.derive)(decoded, signature, sent)?;
             for row in &mut rows {
                 row.swap(2, 3);
             }

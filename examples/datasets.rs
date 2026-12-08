@@ -198,14 +198,14 @@ fn log() -> Envelope {
 /// One decoded event, with typed named arguments and the widths a store needs.
 fn decoded() -> Envelope {
     envelope(Event::Decoded(Box::new(Decoded {
-        name: "Swap".to_owned(),
+        name: "Swap".into(),
         address: CONTRACT,
         // From the protocol manifest that listed the address, not from the ABI.
-        protocol: "uniswap_v3".to_owned(),
-        contract: "UniswapV3Pool".to_owned(),
+        protocol: "uniswap_v3".into(),
+        contract: "UniswapV3Pool".into(),
         event_id: hash(0x08),
         selector: hash(0x07),
-        signature: "Swap(address,address,int256,int256,uint160,uint128,int24)".to_owned(),
+        signature: "Swap(address,address,int256,int256,uint160,uint128,int24)".into(),
         anonymous: false,
         transaction_hash: TX_HASH,
         transaction_index: 0,
@@ -281,7 +281,7 @@ fn contract() -> Envelope {
 /// One row a derivation computed from the decoded swap, beside the log's identity.
 fn derived() -> Envelope {
     envelope(Event::Derived(Box::new(Derived {
-        table: "metric_v1_swaps".to_owned(),
+        table: "metric_v1_swaps".into(),
         address: CONTRACT,
         transaction_hash: TX_HASH,
         transaction_index: 0,
@@ -291,7 +291,7 @@ fn derived() -> Envelope {
         transaction_from_address: Some(Address::from([0x55; 20])),
         transaction_to_address: Some(CONTRACT),
         fields: vec![DerivedField {
-            name: "amount0_raw".to_owned(),
+            name: "amount0_raw".into(),
             value: TypedValue::Int {
                 value: I256::MINUS_ONE,
                 bits: 256,
@@ -357,12 +357,12 @@ fn decoded_arg(name: &str, value: TypedValue) -> DecodedArg {
         _ => unreachable!("fixture argument"),
     };
     DecodedArg {
-        name: name.to_owned(),
+        name: name.into(),
         position,
-        abi_type: indexer::wire::typed::AbiType {
+        abi_type: std::sync::Arc::new(indexer::wire::typed::AbiType {
             kind: kind.to_owned(),
             components: Vec::new(),
-        },
+        }),
         value,
     }
 }

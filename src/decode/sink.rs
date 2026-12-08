@@ -117,35 +117,33 @@ impl<K: EnvelopeSink> DecodingSink<K> {
         chain: &ChainId,
         log: &Log,
     ) -> Result<(Vec<Event>, Option<Claims>), SinkError> {
-        let Some((decoded, claims)) = self.decoder.decode(log) else {
+        let Some((record, claims)) = self
+            .decoder
+            .decode_checked(chain, log, true)
+            .map_err(|error| SinkError::Decode(Box::new(error)))?
+        else {
             return Ok((Vec::new(), None));
         };
         let mut events = Vec::with_capacity(2 + claims.contracts().len());
-        match decoded {
-            Ok(Record { decoded, event }) => {
-                self.decoded += 1;
-                let sent = self
-                    .transaction
-                    .as_ref()
-                    .filter(|sent| sent.hash == log.transaction_hash);
-                let derived = self
-                    .decoder
-                    .derive(chain, event, &decoded, sent)
-                    .map_err(|error| SinkError::Decode(Box::new(error)))?;
+        if let Some(Record {
+            decoded,
+            event,
+            emit_decoded,
+        }) = record
+        {
+            self.decoded += 1;
+            let sent = self
+                .transaction
+                .as_ref()
+                .filter(|sent| sent.hash == log.transaction_hash);
+            let derived = self
+                .decoder
+                .derive(chain, event, &decoded, sent)
+                .map_err(|error| SinkError::Decode(Box::new(error)))?;
+            if emit_decoded {
                 events.push(Event::Decoded(Box::new(decoded)));
-                events.extend(derived.into_iter().map(|row| Event::Derived(Box::new(row))));
             }
-            Err(error) if error.is_invariant() => {
-                return Err(SinkError::Decode(Box::new(error)));
-            }
-            Err(error) => {
-                metrics::decode_failed();
-                warn!(%chain, address = %log.address,
-                    block = log.block_number, block_hash = %log.block_hash,
-                    transaction = %log.transaction_hash, log_index = log.log_index,
-                    event_id = ?self.decoder.event_id(log), selector = ?log.topic0,
-                    error = ?error, "log decode failed; preserving raw record");
-            }
+            events.extend(derived.into_iter().map(|row| Event::Derived(Box::new(row))));
         }
         events.extend(
             claims
@@ -160,12 +158,12 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
     async fn publish(&mut self, envelope: Envelope) -> Result<(), SinkError> {
         let (added, claims) = match &envelope.event {
             Event::Transaction(transaction) => {
-                self.transaction = Some(Sent {
-                    hash: transaction.hash,
-                    from: transaction.from,
-                    to: transaction.to,
-                    input: transaction.input.clone(),
-                });
+                self.transaction = Some(Sent::new(
+                    transaction.hash,
+                    transaction.from,
+                    transaction.to,
+                    transaction.input.clone(),
+                ));
                 (Vec::new(), None)
             }
             Event::Log(log) => self.decode(&envelope.chain, log)?,
@@ -175,7 +173,6 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
             }
             _ => (Vec::new(), None),
         };
-        let chain = envelope.chain.clone();
         let orphaned = match &envelope.event {
             Event::Reorg(reorg) => Some(reorg.orphaned_hashes.clone()),
             _ => None,
@@ -186,6 +183,10 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
             Event::AcceptedBlock(block) => Some(*block),
             _ => None,
         };
+        let chain = (!added.is_empty()
+            || orphaned.is_some()
+            || (marker.is_some() && self.handoffs.is_some()))
+        .then(|| envelope.chain.clone());
         if let Some(block) = marker
             .as_ref()
             .filter(|block| !self.held.remove(&block.hash))
@@ -196,9 +197,8 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
                 .flat_map(|handoffs| handoffs.events(block))
                 .collect();
             for event in records {
-                self.inner
-                    .publish(Envelope::new(chain.clone(), event))
-                    .await?;
+                let chain = chain.clone().unwrap_or_else(|| envelope.chain.clone());
+                self.inner.publish(Envelope::new(chain, event)).await?;
             }
             if let Some(handoffs) = &mut self.handoffs {
                 handoffs.recorded(block);
@@ -206,9 +206,11 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
         }
         self.inner.publish(envelope).await?;
         for event in added {
-            self.inner
-                .publish(Envelope::new(chain.clone(), event))
-                .await?;
+            if let Some(chain) = &chain {
+                self.inner
+                    .publish(Envelope::new(chain.clone(), event))
+                    .await?;
+            }
         }
         if let Some(claims) = claims {
             let admitted = self.decoder.admit(claims);
@@ -219,7 +221,11 @@ impl<K: EnvelopeSink> EnvelopeSink for DecodingSink<K> {
         if let Some(orphaned) = orphaned {
             let retracted = self.decoder.retract(&orphaned);
             if retracted > 0 {
-                info!(%chain, retracted, "retracted contracts created in orphaned blocks");
+                info!(
+                    chain = %chain.as_ref().map_or("", ChainId::as_str),
+                    retracted,
+                    "retracted contracts created in orphaned blocks"
+                );
             }
             if let Some(handoffs) = &mut self.handoffs {
                 handoffs.rejoin(&orphaned);
@@ -681,5 +687,64 @@ mod tests {
             ),
             (None, None)
         );
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_factory_event_skips_decoding_but_still_discovers_child() {
+        let mut catalog = shipped("base");
+        // Subscribe only to Swap, not PoolCreated.
+        let swap_table = catalog
+            .schema()
+            .tables()
+            .iter()
+            .find(|def| def.name.contains("uniswap_v3") && def.name.ends_with("_swap"))
+            .expect("swap table")
+            .id;
+        let subscribed = HashSet::from([swap_table]);
+        catalog.retain_subscribed(&subscribed);
+
+        let mut sink = DecodingSink::new(Decoder::new(catalog, []), Collect::default());
+        let pool = Address::from([0xab; 20]);
+        sink.publish(log(pool_created(pool, B256::with_last_byte(1))))
+            .await
+            .expect("pool created");
+        // PoolCreated was not subscribed -> no `decoded`, but factory discovery still ran.
+        assert_eq!(kinds(&sink), ["log", "contract"]);
+
+        // The discovered pool's Swap IS subscribed -> decodes normally.
+        sink.publish(log(swap(pool))).await.expect("swap");
+        assert_eq!(kinds(&sink), ["log", "contract", "log", "decoded"]);
+    }
+
+    #[tokio::test]
+    async fn derivation_only_subscription_emits_derived_without_decoded() {
+        use alloy_primitives::U256;
+
+        use crate::sink::StoredContract;
+
+        let mut catalog = shipped("robinhood");
+        let derived_table = catalog
+            .schema()
+            .derived_table("metric_v1_swaps")
+            .expect("metric_v1_swaps table")
+            .id;
+        let subscribed = HashSet::from([derived_table]);
+        catalog.retain_subscribed(&subscribed);
+
+        let swap = metric::swap_log(U256::ZERO, U256::ZERO, U256::ZERO);
+        let decoder = Decoder::new(
+            catalog,
+            [StoredContract {
+                protocol: "metric_v1".to_owned(),
+                name: "MetricOmmPool".to_owned(),
+                address: swap.address,
+                block_hash: swap.block_hash,
+                block_number: swap.block_number,
+                log_index: 0,
+            }],
+        );
+        let mut sink = DecodingSink::new(decoder, Collect::default());
+        sink.publish(log(swap)).await.expect("swap");
+        assert_eq!(kinds(&sink), ["log", "derived"]);
     }
 }

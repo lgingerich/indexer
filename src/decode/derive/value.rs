@@ -15,7 +15,7 @@ use super::DeriveError;
 fn argument<'a>(decoded: &'a Decoded, position: usize, name: &str) -> Option<&'a TypedValue> {
     decoded
         .argument(position)
-        .filter(|argument| argument.name == name)
+        .filter(|argument| argument.name.as_ref() == name)
         .map(|argument| &argument.value)
 }
 

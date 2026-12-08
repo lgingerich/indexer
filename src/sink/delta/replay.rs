@@ -27,20 +27,19 @@ use deltalake::arrow::array::{Array as _, AsArray as _, BooleanArray, RecordBatc
 use deltalake::arrow::datatypes::DataType as ArrowType;
 use deltalake::datafusion::dataframe::DataFrame;
 use deltalake::datafusion::error::DataFusionError;
-use deltalake::datafusion::prelude::{Expr, SessionConfig, SessionContext, cast, ident};
-use deltalake::parquet::basic::{Compression, ZstdLevel};
+use deltalake::datafusion::prelude::{Expr, cast, ident};
 use deltalake::parquet::file::properties::WriterProperties;
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::expr::{in_texts, seconds, texts, texts_of, uints, within};
-use super::lake::{CONCURRENT_CHECKPOINTS, Lake};
+use super::lake::{CONCURRENT_CHECKPOINTS, Lake, session_context, zstd_writer};
 use super::open::{Missing, Storage, open_existing, open_table};
-use super::{CONCURRENT_TABLES, DeltaSettings, append_all, record_batches};
+use super::{CONCURRENT_TABLES, DeltaSettings, append_all, record_batches_shared};
 use crate::secret::Secret;
 use crate::sink::store_error::{EngineError, InvalidStoredValue, Operation, StoreError};
-use crate::sink::table::{Row, Schema, Session, Table, TableId};
+use crate::sink::table::{Row, Schema, Session, Table, TableDef, TableId};
 use crate::window::UndoWindow;
 use crate::wire::datasets::evm::Log;
 
@@ -70,7 +69,12 @@ const WRITE_ATTEMPTS: u32 = 4;
 /// so reads can run on tasks of their own.
 #[derive(Debug, Clone)]
 pub struct LogReader {
-    table: DeltaTable,
+    storage: Arc<Storage>,
+    logs: Lake,
+    ledger: Lake,
+    sessions: Option<Lake>,
+    sessions_uri: String,
+    sessions_def: Arc<TableDef>,
     /// How many heights one partition of `logs` covers.
     width: u64,
     /// Every file of `logs`, with the heights it holds, in height order.
@@ -105,7 +109,7 @@ impl LogReader {
     ) -> Result<Self, StoreError> {
         let window = lake.undo_window;
         let root = lake.uri.trim_end_matches('/');
-        let storage = Storage::new(root, &lake.storage)?;
+        let storage = Arc::new(Storage::new(root, &lake.storage)?);
         let checkpoints = Arc::new(Semaphore::new(CONCURRENT_CHECKPOINTS));
         let read = |table: Table| {
             let def = schema.dataset(table);
@@ -118,32 +122,96 @@ impl LogReader {
                 Arc::clone(&checkpoints),
             )
         };
-        let (logs, ledger) = tokio::try_join!(read(Table::Log), read(Table::AcceptedBlock))?;
-        let transactions = if senders {
-            Some(Arc::new(read(Table::Transaction).await?))
-        } else {
-            None
+        let sessions_def = Arc::clone(schema.dataset(Table::Session));
+        let sessions_uri = format!("{root}/{chain}/{}", sessions_def.name);
+        let open_tx = async {
+            if senders {
+                Ok(Some(Arc::new(read(Table::Transaction).await?)))
+            } else {
+                Ok(None)
+            }
         };
+        let (logs, ledger, transactions, sessions) = tokio::try_join!(
+            read(Table::Log),
+            read(Table::AcceptedBlock),
+            open_tx,
+            open_existing(&storage, sessions_uri.clone(), &sessions_def),
+        )?;
         let tip = ledger
             .read_ledger(window)
             .await?
             .last()
             .map(|block| block.height);
-        let sessions = schema.dataset(Table::Session);
-        let uri = format!("{root}/{chain}/{}", sessions.name);
-        let session = match open_existing(&storage, uri, sessions).await? {
-            Some(sessions_lake) => latest_session(&sessions_lake).await?,
+        let session = match &sessions {
+            Some(sessions_lake) => latest_session(sessions_lake).await?,
             None => None,
         };
         Ok(Self {
             files: log_files(&logs)?.into(),
             width: logs.width,
-            table: logs.table,
+            storage,
+            logs,
+            ledger,
+            sessions,
+            sessions_uri,
+            sessions_def,
             tip,
             window,
             session,
             transactions,
         })
+    }
+
+    /// Refreshes only `accepted_blocks` and `sessions` in place so waiting for the lake's
+    /// bound does not reload `logs` or `transactions` on every poll.
+    pub(crate) async fn refresh_tip(&mut self) -> Result<(), StoreError> {
+        self.ledger
+            .table
+            .update_state()
+            .await
+            .map_err(StoreError::engine(
+                Operation::Open,
+                Some(self.ledger.name()),
+            ))?;
+        self.tip = self
+            .ledger
+            .read_ledger(self.window)
+            .await?
+            .last()
+            .map(|block| block.height);
+        if let Some(sessions) = &mut self.sessions {
+            sessions
+                .table
+                .update_state()
+                .await
+                .map_err(StoreError::engine(Operation::Open, Some(sessions.name())))?;
+            self.session = latest_session(sessions).await?;
+        } else if let Some(sessions) =
+            open_existing(&self.storage, self.sessions_uri.clone(), &self.sessions_def).await?
+        {
+            self.session = latest_session(&sessions).await?;
+            self.sessions = Some(sessions);
+        }
+        Ok(())
+    }
+
+    /// Refreshes `logs` (and its file span index) and `transactions` once after waiting
+    /// for the bound finishes.
+    pub(crate) async fn refresh_logs(&mut self) -> Result<(), StoreError> {
+        self.logs
+            .table
+            .update_state()
+            .await
+            .map_err(StoreError::engine(Operation::Open, Some(self.logs.name())))?;
+        self.files = log_files(&self.logs)?.into();
+        if let Some(transactions) = &mut self.transactions {
+            let tx = Arc::make_mut(transactions);
+            tx.table
+                .update_state()
+                .await
+                .map_err(StoreError::engine(Operation::Open, Some(tx.name())))?;
+        }
+        Ok(())
     }
 
     /// The sender, recipient, and input of each transaction of `hashes` in `blocks`, by
@@ -173,15 +241,19 @@ impl LogReader {
         if hashes.is_empty() {
             return Ok(senders);
         }
-        let wanted: HashSet<String> = hashes.iter().map(|hash| format!("{hash:#x}")).collect();
+        let hash_texts: Vec<String> = hashes.iter().map(|hash| format!("{hash:#x}")).collect();
+        let scanned = (hash_texts.len() <= SCAN_ADDRESSES).then(|| hash_texts.clone());
+        let wanted: HashSet<String> = hash_texts.into_iter().collect();
         let plan = |frame: DataFrame| {
-            frame
-                .filter(within("block_number", blocks, transactions.width))?
-                .select(texts_of(&["hash", "from_address", "to_address", "input"]))
+            let frame = frame.filter(within("block_number", blocks, transactions.width))?;
+            match &scanned {
+                Some(scan_hashes) => frame.filter(in_texts("hash", scan_hashes))?,
+                None => frame,
+            }
+            .select(texts_of(&["hash", "from_address", "to_address", "input"]))
         };
         scan(
             (&transactions.table, "transactions"),
-            None,
             streams,
             plan,
             |batch| {
@@ -280,13 +352,11 @@ impl LogReader {
         addresses: &[Address],
         streams: usize,
     ) -> impl Future<Output = Result<Vec<Log>, StoreError>> + Send + 'static {
-        let (table, width) = (self.table.clone(), self.width);
-        let paths: Vec<String> = self
+        let (table, width) = (self.logs.table.clone(), self.width);
+        let has_files = self
             .files
             .iter()
-            .filter(|file| file.low <= *blocks.end() && *blocks.start() <= file.high)
-            .map(|file| file.path.clone())
-            .collect();
+            .any(|file| file.low <= *blocks.end() && *blocks.start() <= file.high);
         let addresses: Vec<String> = addresses
             .iter()
             .map(|address| format!("{address:#x}"))
@@ -296,7 +366,7 @@ impl LogReader {
         let kept: HashSet<String> = addresses.into_iter().collect();
         async move {
             let mut logs = Vec::new();
-            if paths.is_empty() {
+            if !has_files {
                 return Ok(logs);
             }
             let plan = |frame: DataFrame| {
@@ -312,7 +382,7 @@ impl LogReader {
                 }
                 .select(columns)
             };
-            scan((&table, "logs"), Some(paths), streams, plan, |batch| {
+            scan((&table, "logs"), streams, plan, |batch| {
                 logs_of(batch, &kept, &mut logs)
             })
             .await?;
@@ -408,9 +478,7 @@ impl DecodedTables {
         Ok(Self {
             lakes,
             positions,
-            writer: WriterProperties::builder()
-                .set_compression(Compression::ZSTD(ZstdLevel::default()))
-                .build(),
+            writer: zstd_writer(),
         })
     }
 
@@ -456,7 +524,7 @@ impl DecodedTables {
                     keys(&self.lakes[*position], &blocks, protocols, placement)
                 }))
                 .await?;
-            let missing: Vec<(usize, Vec<Row>)> = pending
+            let missing: Vec<(usize, Arc<Vec<Row>>)> = pending
                 .into_iter()
                 .zip(held)
                 .filter_map(|((position, table_rows), held)| {
@@ -464,13 +532,13 @@ impl DecodedTables {
                         .into_iter()
                         .filter(|row| !held.contains(row.dedupe_key()))
                         .collect();
-                    (!unheld.is_empty()).then_some((position, unheld))
+                    (!unheld.is_empty()).then(|| (position, Arc::new(unheld)))
                 })
                 .collect();
             if missing.is_empty() {
                 break;
             }
-            let batches = record_batches(&self.lakes, missing.clone(), placement).await?;
+            let batches = record_batches_shared(&self.lakes, &missing, placement).await?;
             let mut failure = None;
             pending = Vec::new();
             let written = append_all(&self.lakes, &self.writer, batches).await;
@@ -483,7 +551,9 @@ impl DecodedTables {
                     }
                     Err(error) => {
                         failure.get_or_insert(error);
-                        pending.push((position, table_rows));
+                        let owned =
+                            Arc::try_unwrap(table_rows).unwrap_or_else(|arc| (*arc).clone());
+                        pending.push((position, owned));
                     }
                 }
             }
@@ -515,11 +585,15 @@ async fn keys(
     protocols: &[String],
     placement: Placement,
 ) -> Result<HashSet<String>, StoreError> {
+    let width = placement.width(lake.width);
+    if !lake.overlaps_range(blocks, width)? {
+        return Ok(HashSet::new());
+    }
     let column = lake.def.block_number.as_deref().unwrap_or("block_number");
     let decoded = lake.def.id == TableId::Dataset(Table::Decoded);
     let batches = lake
         .read(|frame| {
-            let frame = frame.filter(within(column, blocks, placement.width(lake.width)))?;
+            let frame = frame.filter(within(column, blocks, width))?;
             let frame = if decoded {
                 frame.filter(in_texts("protocol", protocols))?
             } else {
@@ -573,7 +647,6 @@ async fn latest_session(sessions: &Lake) -> Result<Option<Session>, StoreError> 
 /// and its size.
 #[derive(Debug, Clone)]
 struct LogFile {
-    path: String,
     low: u64,
     high: u64,
     /// Its size, compressed.
@@ -620,7 +693,6 @@ fn log_files(logs: &Lake) -> Result<Vec<LogFile>, StoreError> {
             .and_then(|stats| block_span(&stats))
             .unwrap_or_else(|| (start, start.saturating_add(logs.width - 1)));
         files.push(LogFile {
-            path: file.path().into_owned(),
             low,
             high,
             bytes: u64::try_from(file.size()).unwrap_or_default(),
@@ -639,28 +711,20 @@ fn block_span(stats: &str) -> Option<(u64, u64)> {
     Some((height("minValues")?, height("maxValues")?))
 }
 
-/// Runs `plan` over `table`, named `name`, or only its files `paths` when given, on
-/// `streams` streams at most, with filters pushed into the scan so a filter's columns are
-/// read first and the rest only for the rows it keeps, and hands each batch to `each` as
-/// it arrives, so no more than a few batches are held at once.
+/// Runs `plan` over `table`, named `name`, on `streams` streams at most, with filters
+/// pushed into the scan so a filter's columns are read first and the rest only for the
+/// rows it keeps, and hands each batch to `each` as it arrives, so no more than a few
+/// batches are held at once.
 async fn scan(
     (table, name): (&DeltaTable, &str),
-    paths: Option<Vec<String>>,
     streams: usize,
     plan: impl FnOnce(DataFrame) -> Result<DataFrame, DataFusionError>,
     mut each: impl FnMut(&RecordBatch) -> Result<(), InvalidStoredValue>,
 ) -> Result<(), StoreError> {
     let read = async {
-        let mut config = SessionConfig::new().with_target_partitions(streams);
-        config.options_mut().execution.parquet.pushdown_filters = true;
-        config.options_mut().execution.parquet.reorder_filters = true;
-        let ctx = SessionContext::new_with_config(config);
+        let ctx = session_context(Some(streams));
         table.update_datafusion_session(&ctx.state())?;
-        let provider = table.table_provider();
-        let provider = match paths {
-            Some(paths) => provider.with_file_paths(paths).await?,
-            None => provider.await?,
-        };
+        let provider = table.table_provider().await?;
         let mut batches = plan(ctx.read_table(provider)?)?.execute_stream().await?;
         while let Some(batch) = batches.next().await {
             each(&batch?)?;
@@ -748,12 +812,7 @@ mod tests {
     use super::{LogFile, READ_BYTES, block_span, reads};
 
     fn file(low: u64, high: u64, bytes: u64) -> LogFile {
-        LogFile {
-            path: String::new(),
-            low,
-            high,
-            bytes,
-        }
+        LogFile { low, high, bytes }
     }
 
     /// Small files gather into one read until it reaches its size; files whose heights

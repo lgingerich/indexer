@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use alloy_primitives::B256;
 
 use crate::sink::store::contract::{Harness, datasets};
-use crate::sink::table::TableId;
 use crate::sink::{EnvelopeSink as _, SinkError};
 use crate::wire::envelope::{ChainId, Envelope, Event, Reorg};
 
@@ -143,7 +142,7 @@ mod contract {
 
 fn numeric_words(negative: bool, magnitude: U256) -> Vec<i16> {
     let mut out = BytesMut::new();
-    write_numeric(negative, magnitude, &mut out).expect("a uint256 fits");
+    write_numeric(negative, magnitude, &mut out);
     out.as_chunks::<2>()
         .0
         .iter()
@@ -186,7 +185,7 @@ fn numeric_binary_reads_back_what_it_wrote() {
         (false, U256::MAX),
     ] {
         let mut out = BytesMut::new();
-        write_numeric(negative, magnitude, &mut out).expect("a uint256 fits");
+        write_numeric(negative, magnitude, &mut out);
         assert_eq!(
             read_numeric(&out).expect("reads back"),
             Value::BigInt {

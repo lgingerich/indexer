@@ -104,7 +104,7 @@ const STOP_FLUSH: Duration = Duration::from_secs(15);
 /// drain takes it.
 #[derive(Debug)]
 struct Parcel {
-    envelopes: Vec<Envelope>,
+    envelopes: Vec<Arc<Envelope>>,
     /// When ingest handed the block over, which its [`wait`](Batching::wait) counts from:
     /// a block queued behind a slow commit has waited already.
     sent: Instant,
@@ -153,7 +153,7 @@ pub(crate) struct ChannelSink {
     /// The envelope budget. A block's share travels with it and is freed when the drain
     /// has taken it.
     room: Arc<Semaphore>,
-    batch: Vec<Envelope>,
+    batch: Vec<Arc<Envelope>>,
     /// Newest canonical head ingest has sampled. Storage reads it when a commit lands.
     head: Arc<AtomicU64>,
     /// The store this sends to, as its lag is reported.
@@ -199,6 +199,14 @@ impl EnvelopeSink for ChannelSink {
     fn publish(
         &mut self,
         envelope: Envelope,
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        self.batch.push(Arc::new(envelope));
+        std::future::ready(Ok(()))
+    }
+
+    fn publish_shared(
+        &mut self,
+        envelope: Arc<Envelope>,
     ) -> impl Future<Output = Result<(), SinkError>> + Send {
         self.batch.push(envelope);
         std::future::ready(Ok(()))
@@ -422,7 +430,7 @@ impl ChannelReceiver {
         pending.blocks += 1;
         for envelope in block.envelopes {
             self.progress.note(&envelope);
-            sink.publish(envelope).await?;
+            sink.publish_shared(envelope).await?;
         }
         Ok(())
     }

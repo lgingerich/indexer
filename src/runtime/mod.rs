@@ -459,10 +459,11 @@ impl<B: BlockSource + 'static> Pipeline<B> {
             source,
             start_block,
             stop_block,
-            catalog,
+            mut catalog,
             schema,
             ..
         } = self;
+        catalog.retain_subscribed(&tables);
         let sinks = vec![(StdoutJsonSink::new(), tables)];
         let sink = DecodingSink::new(Decoder::new(catalog, []), Router::new(schema, sinks));
         Machine::new(source, sink, Vec::new())

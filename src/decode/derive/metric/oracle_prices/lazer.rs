@@ -28,12 +28,49 @@ const UPDATE_HEADER: usize = 4 + 65 + 2;
 /// The decimals the oracle stores a price at.
 const TARGET_DECIMALS: i32 = 8;
 
-/// What the oracle stores for `feed` from `input`, the newest of its updates there, or
-/// `None` when it holds none the oracle stores.
-pub(super) fn stored(input: &[u8], feed: u32) -> Option<Stored> {
-    payloads(input)
-        .filter_map(|payload| stored_in(payload, feed))
-        .max_by_key(|stored| stored.timestamp_ms)
+/// Parses every valid Lazer payload in `input` once, keeping the newest stored update per
+/// feed id. A feed whose normalization is refused discards that feed from the current
+/// payload without rejecting other feeds in the same payload.
+pub(super) fn parse_all(input: &[u8]) -> std::collections::HashMap<u32, Stored> {
+    let mut best: std::collections::HashMap<u32, Stored> = std::collections::HashMap::new();
+    for payload in payloads(input) {
+        let Some(feeds) = parse(payload) else {
+            continue;
+        };
+        let mut in_payload: std::collections::HashMap<u32, Option<Stored>> =
+            std::collections::HashMap::new();
+        for parsed in feeds {
+            let entry = in_payload.entry(parsed.id);
+            match parsed.normalize() {
+                Ok(Some(value)) => {
+                    entry
+                        .and_modify(|slot| {
+                            if let Some(kept) = slot
+                                && value.timestamp_ms > kept.timestamp_ms
+                            {
+                                *kept = value;
+                            }
+                        })
+                        .or_insert(Some(value));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    entry.and_modify(|slot| *slot = None).or_insert(None);
+                }
+            }
+        }
+        for (id, value) in in_payload {
+            let Some(value) = value else { continue };
+            best.entry(id)
+                .and_modify(|kept| {
+                    if value.timestamp_ms > kept.timestamp_ms {
+                        *kept = value;
+                    }
+                })
+                .or_insert(value);
+        }
+    }
+    best
 }
 
 /// Every Lazer payload in `input`, by its update's magic, its length fitting, and its own
@@ -53,23 +90,6 @@ fn payloads(input: &[u8]) -> impl Iterator<Item = &[u8]> {
         let payload = update.get(UPDATE_HEADER..UPDATE_HEADER + length)?;
         payload.starts_with(&PAYLOAD_MAGIC).then_some(payload)
     })
-}
-
-/// What the oracle stores for `feed` from `payload`, or `None` when the payload does not
-/// hold it, the oracle would refuse the payload, or it would skip the feed.
-fn stored_in(payload: &[u8], feed: u32) -> Option<Stored> {
-    let mut stored = None;
-    for parsed in parse(payload)? {
-        if parsed.id == feed
-            && let Some(value) = parsed.normalize().ok()?
-            && stored
-                .as_ref()
-                .is_none_or(|kept: &Stored| value.timestamp_ms > kept.timestamp_ms)
-        {
-            stored = Some(value);
-        }
-    }
-    stored
 }
 
 /// One feed of a payload, its properties as the oracle reads them, missing ones zero.

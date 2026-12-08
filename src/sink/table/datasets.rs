@@ -5,204 +5,218 @@ use std::sync::Arc;
 use crate::wire::datasets::evm::{Block, Contract, Decoded, Log, Transaction};
 use crate::wire::envelope::{BlockMeta, ChainId, Event, Handoff, Reorg};
 
-use super::{
-    Cell, Column, Row, Session, Table, TableBuilder, TableDef, TableError, TableId, Timestamp,
-    Value,
-};
+use super::{Cell, Column, Row, Session, Table, TableDef, TableError, TableId, Timestamp, Value};
 
-/// Reads one column's value from a record.
-type Read<R> = Box<dyn Fn(&R) -> Result<Value, serde_json::Error> + Send + Sync>;
-
-/// A dataset table: its definition, and how each column reads a record of type `R`.
+/// A dataset table: its definition, and a statically-dispatched extractor for `R`.
 struct Dataset<R> {
     def: Arc<TableDef>,
-    reads: Vec<Read<R>>,
+    fill: fn(&R, &mut Vec<Value>) -> Result<(), serde_json::Error>,
 }
 
 impl<R> Dataset<R> {
     /// The record's row, keyed by `chain` and the record's `key`.
     fn row(&self, record: &R, chain: &ChainId, key: String) -> Result<Row, TableError> {
-        let values = self
-            .reads
-            .iter()
-            .map(|read| read(record))
-            .collect::<Result<_, _>>()
-            .map_err(|source| TableError::Json {
-                table: self.def.name.clone(),
-                source,
-            })?;
+        let mut values = Vec::with_capacity(self.def.columns.len());
+        (self.fill)(record, &mut values).map_err(|source| TableError::Json {
+            table: self.def.name.clone(),
+            source,
+        })?;
         Row::new(&self.def, values, chain.as_str(), key)
     }
 }
 
-/// Declares a dataset table one field at a time. A column's type and nullability are the
-/// field's own, through [`Cell`].
-struct DatasetBuilder<R> {
-    table: TableBuilder,
-    reads: Vec<Read<R>>,
+/// Declares a [`Column`] whose type and nullability come from a [`Cell`] read by value.
+fn column_for<R, C: Cell>(name: &'static str, _read: fn(&R) -> C) -> Column {
+    Column::new(name, C::TYPE, C::NULLABLE)
 }
 
-impl<R: 'static> DatasetBuilder<R> {
-    fn new(table: Table) -> Self {
-        Self {
-            table: TableDef::builder(TableId::Dataset(table), table.name()),
-            reads: Vec::new(),
+/// Declares a [`Column`] whose type and nullability come from a [`Cell`] read by reference.
+fn column_for_ref<R, C: Cell>(name: &'static str, _read: fn(&R) -> &C) -> Column {
+    Column::new(name, C::TYPE, C::NULLABLE)
+}
+
+/// Declares a dataset table and its statically-dispatched row extractor from one column list,
+/// so column types/nullability (`Cell::TYPE`/`Cell::NULLABLE`) and row extraction cannot drift.
+macro_rules! dataset {
+    (
+        $table:expr, $record:ty,
+        reorg_by($reorg_hash:expr, $reorg_number:expr),
+        $($kind:ident($col:expr, |$arg:ident| $expr:expr)),* $(,)?
+    ) => {
+        dataset!(@build $table, $record, Some(($reorg_hash, $reorg_number)), $($kind($col, |$arg| $expr)),*)
+    };
+    (
+        $table:expr, $record:ty,
+        $($kind:ident($col:expr, |$arg:ident| $expr:expr)),* $(,)?
+    ) => {
+        dataset!(@build $table, $record, None, $($kind($col, |$arg| $expr)),*)
+    };
+    (
+        @build $table:expr, $record:ty, $reorg:expr,
+        $($kind:ident($col:expr, |$arg:ident| $expr:expr)),*
+    ) => {{
+        fn fill(record: &$record, out: &mut Vec<Value>) -> Result<(), serde_json::Error> {
+            $(
+                out.push(dataset!(@push $kind, record, $arg, $expr)?);
+            )*
+            Ok(())
         }
-    }
-
-    /// A column holding a field read by value: a number, a hash, an address.
-    fn col<C: Cell + 'static>(mut self, name: &'static str, read: fn(&R) -> C) -> Self {
-        self.table = self.table.column(Column::new(name, C::TYPE, C::NULLABLE));
-        self.reads
-            .push(Box::new(move |record| read(record).value()));
-        self
-    }
-
-    /// A column holding a field read by reference: bytes, text, a list.
-    fn col_ref<C: Cell + 'static>(mut self, name: &'static str, read: fn(&R) -> &C) -> Self {
-        self.table = self.table.column(Column::new(name, C::TYPE, C::NULLABLE));
-        self.reads
-            .push(Box::new(move |record| read(record).value()));
-        self
-    }
-
-    fn reorg_by(mut self, hash: &'static str, number: &'static str) -> Self {
-        self.table = self.table.reorg_by(hash, number);
-        self
-    }
-
-    fn build(self) -> Result<Dataset<R>, TableError> {
+        let mut builder = TableDef::builder(TableId::Dataset($table), $table.name())
+            $( .column(dataset!(@col $kind, $record, $col, |$arg| $expr)) )*;
+        if let Some((reorg_hash, reorg_number)) = $reorg {
+            builder = builder.reorg_by(reorg_hash, reorg_number);
+        }
         Ok(Dataset {
-            def: Arc::new(self.table.build()?),
-            reads: self.reads,
+            def: Arc::new(builder.build()?),
+            fill,
         })
-    }
+    }};
+    (@col col, $record:ty, $col:expr, |$arg:ident| $expr:expr) => {
+        column_for::<$record, _>($col, |$arg| $expr)
+    };
+    (@col col_ref, $record:ty, $col:expr, |$arg:ident| $expr:expr) => {
+        column_for_ref::<$record, _>($col, |$arg| $expr)
+    };
+    (@push col, $record:expr, $arg:ident, $expr:expr) => {{
+        let $arg = $record;
+        Cell::value(&($expr))
+    }};
+    (@push col_ref, $record:expr, $arg:ident, $expr:expr) => {{
+        let $arg = $record;
+        Cell::value($expr)
+    }};
 }
 
 fn blocks() -> Result<Dataset<Block>, TableError> {
-    DatasetBuilder::<Block>::new(Table::Block)
-        .col("number", |b| b.number)
-        .col("hash", |b| b.hash)
-        .col("parent_hash", |b| b.parent_hash)
-        .col("timestamp", |b| Timestamp(b.timestamp))
-        .col("nonce", |b| b.nonce)
-        .col("ommers_hash", |b| b.ommers_hash)
-        .col("transactions_root", |b| b.transactions_root)
-        .col("state_root", |b| b.state_root)
-        .col("receipts_root", |b| b.receipts_root)
-        .col("withdrawals_root", |b| b.withdrawals_root)
-        .col("logs_bloom", |b| b.logs_bloom)
-        .col("miner", |b| b.miner)
-        .col("difficulty", |b| b.difficulty)
-        .col("total_difficulty", |b| b.total_difficulty)
-        .col("size", |b| b.size)
-        .col_ref("extra_data", |b| &b.extra_data)
-        .col("gas_limit", |b| b.gas_limit)
-        .col("gas_used", |b| b.gas_used)
-        .col("transaction_count", |b| b.transaction_count)
-        .col("base_fee_per_gas", |b| b.base_fee_per_gas)
-        .col("blob_gas_used", |b| b.blob_gas_used)
-        .col("excess_blob_gas", |b| b.excess_blob_gas)
-        .col("parent_beacon_block_root", |b| b.parent_beacon_block_root)
-        .col("mix_hash", |b| b.mix_hash)
-        .col_ref("withdrawals", |b| &b.withdrawals)
-        .col("requests_hash", |b| b.requests_hash)
-        .col("l1_block_number", |b| b.l1_block_number)
-        .col("send_count", |b| b.send_count)
-        .col("send_root", |b| b.send_root)
-        .col_ref("ommers", |b| &b.ommers)
-        .col_ref("transaction_hashes", |b| &b.transaction_hashes)
-        .reorg_by("hash", "number")
-        .build()
+    dataset!(
+        Table::Block,
+        Block,
+        reorg_by("hash", "number"),
+        col("number", |b| b.number),
+        col("hash", |b| b.hash),
+        col("parent_hash", |b| b.parent_hash),
+        col("timestamp", |b| Timestamp(b.timestamp)),
+        col("nonce", |b| b.nonce),
+        col("ommers_hash", |b| b.ommers_hash),
+        col("transactions_root", |b| b.transactions_root),
+        col("state_root", |b| b.state_root),
+        col("receipts_root", |b| b.receipts_root),
+        col("withdrawals_root", |b| b.withdrawals_root),
+        col("logs_bloom", |b| b.logs_bloom),
+        col("miner", |b| b.miner),
+        col("difficulty", |b| b.difficulty),
+        col("total_difficulty", |b| b.total_difficulty),
+        col("size", |b| b.size),
+        col_ref("extra_data", |b| &b.extra_data),
+        col("gas_limit", |b| b.gas_limit),
+        col("gas_used", |b| b.gas_used),
+        col("transaction_count", |b| b.transaction_count),
+        col("base_fee_per_gas", |b| b.base_fee_per_gas),
+        col("blob_gas_used", |b| b.blob_gas_used),
+        col("excess_blob_gas", |b| b.excess_blob_gas),
+        col("parent_beacon_block_root", |b| b.parent_beacon_block_root),
+        col("mix_hash", |b| b.mix_hash),
+        col_ref("withdrawals", |b| &b.withdrawals),
+        col("requests_hash", |b| b.requests_hash),
+        col("l1_block_number", |b| b.l1_block_number),
+        col("send_count", |b| b.send_count),
+        col("send_root", |b| b.send_root),
+        col_ref("ommers", |b| &b.ommers),
+        col_ref("transaction_hashes", |b| &b.transaction_hashes),
+    )
 }
 
 fn transactions() -> Result<Dataset<Transaction>, TableError> {
-    DatasetBuilder::<Transaction>::new(Table::Transaction)
-        .col("hash", |t| t.hash)
-        .col("nonce", |t| t.nonce)
-        .col("transaction_index", |t| t.transaction_index)
-        .col("from_address", |t| t.from)
-        .col("to_address", |t| t.to)
-        .col("value", |t| t.value)
-        .col("gas", |t| t.gas)
-        .col("gas_price", |t| t.gas_price)
-        .col("max_fee_per_gas", |t| t.max_fee_per_gas)
-        .col("max_priority_fee_per_gas", |t| t.max_priority_fee_per_gas)
-        .col("max_fee_per_blob_gas", |t| t.max_fee_per_blob_gas)
-        .col_ref("input", |t| &t.input)
-        .col("transaction_type", |t| t.transaction_type)
-        .col("chain_id", |t| t.chain_id)
-        .col_ref("access_list", |t| &t.access_list)
-        .col_ref("blob_versioned_hashes", |t| &t.blob_versioned_hashes)
-        .col_ref("authorization_list", |t| &t.authorization_list)
-        .col("r", |t| t.r)
-        .col("s", |t| t.s)
-        .col("v", |t| t.v)
-        .col("y_parity", |t| t.y_parity)
-        .col("receipt_status", |t| t.receipt_status)
-        .col("receipt_gas_used", |t| t.receipt_gas_used)
-        .col("receipt_cumulative_gas_used", |t| {
-            t.receipt_cumulative_gas_used
-        })
-        .col("receipt_effective_gas_price", |t| {
-            t.receipt_effective_gas_price
-        })
-        .col("receipt_contract_address", |t| t.receipt_contract_address)
-        .col("receipt_logs_bloom", |t| t.receipt_logs_bloom)
-        .col("receipt_blob_gas_used", |t| t.receipt_blob_gas_used)
-        .col("receipt_blob_gas_price", |t| t.receipt_blob_gas_price)
-        .col("receipt_gas_used_for_l1", |t| t.receipt_gas_used_for_l1)
-        .col("receipt_l1_block_number", |t| t.receipt_l1_block_number)
-        .col("log_count", |t| t.log_count)
-        .col("block_timestamp", |t| Timestamp(t.block_timestamp))
-        .col("block_number", |t| t.block_number)
-        .col("block_hash", |t| t.block_hash)
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Transaction,
+        Transaction,
+        reorg_by("block_hash", "block_number"),
+        col("hash", |t| t.hash),
+        col("nonce", |t| t.nonce),
+        col("transaction_index", |t| t.transaction_index),
+        col("from_address", |t| t.from),
+        col("to_address", |t| t.to),
+        col("value", |t| t.value),
+        col("gas", |t| t.gas),
+        col("gas_price", |t| t.gas_price),
+        col("max_fee_per_gas", |t| t.max_fee_per_gas),
+        col("max_priority_fee_per_gas", |t| t.max_priority_fee_per_gas),
+        col("max_fee_per_blob_gas", |t| t.max_fee_per_blob_gas),
+        col_ref("input", |t| &t.input),
+        col("transaction_type", |t| t.transaction_type),
+        col("chain_id", |t| t.chain_id),
+        col_ref("access_list", |t| &t.access_list),
+        col_ref("blob_versioned_hashes", |t| &t.blob_versioned_hashes),
+        col_ref("authorization_list", |t| &t.authorization_list),
+        col("r", |t| t.r),
+        col("s", |t| t.s),
+        col("v", |t| t.v),
+        col("y_parity", |t| t.y_parity),
+        col("receipt_status", |t| t.receipt_status),
+        col("receipt_gas_used", |t| t.receipt_gas_used),
+        col("receipt_cumulative_gas_used", |t| t
+            .receipt_cumulative_gas_used),
+        col("receipt_effective_gas_price", |t| t
+            .receipt_effective_gas_price),
+        col("receipt_contract_address", |t| t.receipt_contract_address),
+        col("receipt_logs_bloom", |t| t.receipt_logs_bloom),
+        col("receipt_blob_gas_used", |t| t.receipt_blob_gas_used),
+        col("receipt_blob_gas_price", |t| t.receipt_blob_gas_price),
+        col("receipt_gas_used_for_l1", |t| t.receipt_gas_used_for_l1),
+        col("receipt_l1_block_number", |t| t.receipt_l1_block_number),
+        col("log_count", |t| t.log_count),
+        col("block_timestamp", |t| Timestamp(t.block_timestamp)),
+        col("block_number", |t| t.block_number),
+        col("block_hash", |t| t.block_hash),
+    )
 }
 
 fn logs() -> Result<Dataset<Log>, TableError> {
-    DatasetBuilder::<Log>::new(Table::Log)
-        .col("log_index", |l| l.log_index)
-        .col("transaction_hash", |l| l.transaction_hash)
-        .col("transaction_index", |l| l.transaction_index)
-        .col("address", |l| l.address)
-        .col("topic0", |l| l.topic0)
-        .col("topic1", |l| l.topic1)
-        .col("topic2", |l| l.topic2)
-        .col("topic3", |l| l.topic3)
-        .col_ref("data", |l| &l.data)
-        .col("removed", |l| l.removed)
-        .col("block_number", |l| l.block_number)
-        .col("block_hash", |l| l.block_hash)
-        .col("block_timestamp", |l| Timestamp(l.block_timestamp))
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Log,
+        Log,
+        reorg_by("block_hash", "block_number"),
+        col("log_index", |l| l.log_index),
+        col("transaction_hash", |l| l.transaction_hash),
+        col("transaction_index", |l| l.transaction_index),
+        col("address", |l| l.address),
+        col("topic0", |l| l.topic0),
+        col("topic1", |l| l.topic1),
+        col("topic2", |l| l.topic2),
+        col("topic3", |l| l.topic3),
+        col_ref("data", |l| &l.data),
+        col("removed", |l| l.removed),
+        col("block_number", |l| l.block_number),
+        col("block_hash", |l| l.block_hash),
+        col("block_timestamp", |l| Timestamp(l.block_timestamp)),
+    )
 }
 
 /// What identifies a decoded record is typed columns, so a store keys, joins, and filters
 /// on them without parsing; the arguments, which vary per event, are documents in their
 /// raw ABI form. Each event's own table has them typed.
 fn decoded_logs() -> Result<Dataset<Decoded>, TableError> {
-    DatasetBuilder::<Decoded>::new(Table::Decoded)
-        .col_ref("name", |d| &d.name)
-        .col("address", |d| d.address)
-        .col_ref("protocol", |d| &d.protocol)
-        .col_ref("contract", |d| &d.contract)
-        .col("selector", |d| d.selector)
-        .col("event_id", |d| d.event_id)
-        .col_ref("signature", |d| &d.signature)
-        .col("anonymous", |d| d.anonymous)
-        .col("transaction_hash", |d| d.transaction_hash)
-        .col("transaction_index", |d| d.transaction_index)
-        .col("log_index", |d| d.log_index)
-        .col_ref("indexed", |d| &d.indexed)
-        .col_ref("body", |d| &d.body)
-        .col("block_number", |d| d.block_number)
-        .col("block_hash", |d| d.block_hash)
-        .col("block_timestamp", |d| Timestamp(d.block_timestamp))
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Decoded,
+        Decoded,
+        reorg_by("block_hash", "block_number"),
+        col_ref("name", |d| &d.name),
+        col("address", |d| d.address),
+        col_ref("protocol", |d| &d.protocol),
+        col_ref("contract", |d| &d.contract),
+        col("selector", |d| d.selector),
+        col("event_id", |d| d.event_id),
+        col_ref("signature", |d| &d.signature),
+        col("anonymous", |d| d.anonymous),
+        col("transaction_hash", |d| d.transaction_hash),
+        col("transaction_index", |d| d.transaction_index),
+        col("log_index", |d| d.log_index),
+        col_ref("indexed", |d| &d.indexed),
+        col_ref("body", |d| &d.body),
+        col("block_number", |d| d.block_number),
+        col("block_hash", |d| d.block_hash),
+        col("block_timestamp", |d| Timestamp(d.block_timestamp)),
+    )
 }
 
 /// The `contracts` columns every store reads back at startup, in the order a restore
@@ -238,63 +252,73 @@ pub const REORG_COLUMNS: [&str; 3] = ["height", "dedupe_key", "orphaned_hashes"]
 /// The provenance columns of Allium's `dex.pools`, generalized past pools: what was
 /// created, by which factory, and where its creation log sits.
 fn contracts() -> Result<Dataset<Contract>, TableError> {
-    DatasetBuilder::<Contract>::new(Table::Contract)
-        .col_ref("protocol", |c| &c.protocol)
-        .col_ref("name", |c| &c.name)
-        .col("address", |c| c.address)
-        .col("factory_address", |c| c.factory_address)
-        .col("transaction_hash", |c| c.transaction_hash)
-        .col("transaction_index", |c| c.transaction_index)
-        .col("log_index", |c| c.log_index)
-        .col("block_number", |c| c.block_number)
-        .col("block_hash", |c| c.block_hash)
-        .col("block_timestamp", |c| Timestamp(c.block_timestamp))
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Contract,
+        Contract,
+        reorg_by("block_hash", "block_number"),
+        col_ref("protocol", |c| &c.protocol),
+        col_ref("name", |c| &c.name),
+        col("address", |c| c.address),
+        col("factory_address", |c| c.factory_address),
+        col("transaction_hash", |c| c.transaction_hash),
+        col("transaction_index", |c| c.transaction_index),
+        col("log_index", |c| c.log_index),
+        col("block_number", |c| c.block_number),
+        col("block_hash", |c| c.block_hash),
+        col("block_timestamp", |c| Timestamp(c.block_timestamp)),
+    )
 }
 
 /// A reorg belongs to no block: its rows are the record of what was retracted.
 fn reorgs() -> Result<Dataset<Reorg>, TableError> {
-    DatasetBuilder::<Reorg>::new(Table::Reorg)
-        .col("height", |r| r.height)
-        .col("new_head_hash", |r| r.new_head_hash)
-        .col_ref("orphaned_hashes", |r| &r.orphaned_hashes)
-        .build()
+    dataset!(
+        Table::Reorg,
+        Reorg,
+        col("height", |r| r.height),
+        col("new_head_hash", |r| r.new_head_hash),
+        col_ref("orphaned_hashes", |r| &r.orphaned_hashes),
+    )
 }
 
 /// The identity and linkage a restart needs, and nothing else.
 fn accepted_blocks() -> Result<Dataset<BlockMeta>, TableError> {
-    DatasetBuilder::<BlockMeta>::new(Table::AcceptedBlock)
-        .col("height", |a| a.height)
-        .col("hash", |a| a.hash)
-        .col("parent_hash", |a| a.parent_hash)
-        .col("timestamp", |a| Timestamp(a.timestamp))
-        .reorg_by("hash", "height")
-        .build()
+    dataset!(
+        Table::AcceptedBlock,
+        BlockMeta,
+        reorg_by("hash", "height"),
+        col("height", |a| a.height),
+        col("hash", |a| a.hash),
+        col("parent_hash", |a| a.parent_hash),
+        col("timestamp", |a| Timestamp(a.timestamp)),
+    )
 }
 
 /// A run of the store, from the first block it wrote.
 fn sessions() -> Result<Dataset<Session>, TableError> {
-    DatasetBuilder::<Session>::new(Table::Session)
-        .col("block_number", |s| s.block_number)
-        .col("block_hash", |s| s.block_hash)
-        .col("block_timestamp", |s| Timestamp(s.block_timestamp))
-        .col_ref("events", |s| &s.events)
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Session,
+        Session,
+        reorg_by("block_hash", "block_number"),
+        col("block_number", |s| s.block_number),
+        col("block_hash", |s| s.block_hash),
+        col("block_timestamp", |s| Timestamp(s.block_timestamp)),
+        col_ref("events", |s| &s.events),
+    )
 }
 
 /// A contract a backfill handed over, from the first block decoded with it.
 fn handoffs() -> Result<Dataset<Handoff>, TableError> {
-    DatasetBuilder::<Handoff>::new(Table::Handoff)
-        .col_ref("protocol", |h| &h.protocol)
-        .col_ref("name", |h| &h.name)
-        .col("address", |h| h.address)
-        .col("block_number", |h| h.block_number)
-        .col("block_hash", |h| h.block_hash)
-        .col("block_timestamp", |h| Timestamp(h.block_timestamp))
-        .reorg_by("block_hash", "block_number")
-        .build()
+    dataset!(
+        Table::Handoff,
+        Handoff,
+        reorg_by("block_hash", "block_number"),
+        col_ref("protocol", |h| &h.protocol),
+        col_ref("name", |h| &h.name),
+        col("address", |h| h.address),
+        col("block_number", |h| h.block_number),
+        col("block_hash", |h| h.block_hash),
+        col("block_timestamp", |h| Timestamp(h.block_timestamp)),
+    )
 }
 
 /// Every dataset table, declared once per run.
@@ -429,13 +453,13 @@ mod tests {
                 ..Log::default()
             })),
             Event::Decoded(Box::new(Decoded {
-                name: "Swap".to_owned(),
+                name: "Swap".into(),
                 address: Address::from([0xd0; 20]),
-                protocol: "uniswap_v3".to_owned(),
-                contract: "UniswapV3Pool".to_owned(),
+                protocol: "uniswap_v3".into(),
+                contract: "UniswapV3Pool".into(),
                 event_id: hash(0x08),
                 selector: hash(0x07),
-                signature: "Swap(address)".to_owned(),
+                signature: "Swap(address)".into(),
                 anonymous: false,
                 transaction_hash: TxHash::from([0x11; 32]),
                 transaction_index: 3,

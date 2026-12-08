@@ -48,7 +48,11 @@ pub(in crate::decode) const SWAPS: Derivation = Derivation {
 };
 
 /// A `Swap`'s row.
-fn swap(decoded: &Decoded, _: usize, _: Option<&[u8]>) -> Result<Vec<Row>, DeriveError> {
+fn swap(
+    decoded: &Decoded,
+    _: usize,
+    _: Option<&super::super::Sent>,
+) -> Result<Vec<Row>, DeriveError> {
     let sender = address(decoded, 0, "sender")?;
     let recipient = address(decoded, 1, "recipient")?;
     let details = uint(decoded, 2, "details", 256)?;

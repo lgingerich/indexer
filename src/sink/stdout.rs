@@ -39,9 +39,22 @@ impl StdoutJsonSink {
 
 impl EnvelopeSink for StdoutJsonSink {
     async fn publish(&mut self, envelope: Envelope) -> Result<(), SinkError> {
+        self.write_line(&envelope).await
+    }
+
+    async fn publish_shared(
+        &mut self,
+        envelope: std::sync::Arc<Envelope>,
+    ) -> Result<(), SinkError> {
+        self.write_line(&envelope).await
+    }
+}
+
+impl StdoutJsonSink {
+    async fn write_line(&self, envelope: &Envelope) -> Result<(), SinkError> {
         // Compact, one envelope per line: the encoding the wire contract pins in
         // `crate::wire::envelope`.
-        let mut line = serde_json::to_string(&envelope)?;
+        let mut line = serde_json::to_string(envelope)?;
         line.push('\n');
         let mut stdout = tokio::io::stdout();
         stdout.write_all(line.as_bytes()).await?;
