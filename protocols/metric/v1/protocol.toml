@@ -42,21 +42,23 @@ addresses = { bsc = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974
 
 [[contract]]
 abi = ["MultiplierOracle.json"]
-# Prices Robinhood stock tokens: a Pyth feed (its `UNDERLYING`, `PythOracle` above) times
-# the token's multiplier, the shares one token redeems for. It stores no prices; each
-# `FeedCreated` binds a feed to its underlying feed and token, and stock tokens come from
-# there. Two on Robinhood Chain, the second unused since its integrator whitelisting
-# lapsed; the first on BNB Smart Chain too, with no pools yet. Not on Ethereum.
+# Prices tokenized stocks (Robinhood stock tokens on Robinhood Chain, Binance bStocks on
+# BNB Smart Chain): a Pyth feed (its `UNDERLYING`, `PythOracle` above) times the token's
+# multiplier, the shares one token redeems for. It stores no prices; each `FeedCreated`
+# binds a feed to its underlying feed and token, and stock tokens come from there. Two on
+# Robinhood Chain, the second unused since its integrator whitelisting lapsed; the first
+# on BNB Smart Chain too. Not on Ethereum.
 addresses = { bsc = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166"], robinhood = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166", "0x448d67117763B8ED3aa2af2b864fAeE83E88efB5"] }
 
 [[contract]]
 abi = ["RobinhoodStockToken.json"]
 table = "stock_token"
-# A Robinhood stock token's multiplier and its issuer's pause, which `MultiplierOracle`
-# reads with each price: a change is scheduled, taking effect at `effectiveAtTimestamp`.
-# Only those three events: the ABI is cut from the beacon implementation verified on
-# Robinhood Chain, leaving out every transfer. A passthrough feed's token is zero, which
-# discovers nothing.
+# A tokenized stock's ERC-8056 / BEP-677 multiplier and issuer pause, which
+# `MultiplierOracle` reads with each price: a change is scheduled, taking effect at
+# `effectiveAtTimestamp`. Only those three events: the ABI is cut from the beacon
+# implementation verified on Robinhood Chain, leaving out every transfer (bStocks emit the
+# same `UIMultiplierUpdated` event). A passthrough feed's token is zero, which discovers
+# nothing.
 created_by = [{ contract = "MultiplierOracle", event = "FeedCreated", param = "token" }]
 
 [[contract]]
@@ -73,8 +75,9 @@ abi = ["AnchoredProviderFactory.json"]
 table = "anchored_factory"
 # Deploys the anchored price providers most pools quote from: each `ProviderDeployed`
 # names its oracle, its base feed and, for a synthetic pair, its quote feed. A provider's
-# reference price is its oracle's mid, or the base mid over the quote mid.
-addresses = { bsc = ["0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], ethereum = ["0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], robinhood = ["0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"] }
+# reference price is its oracle's mid, or the base mid over the quote mid. Current factory
+# first, then the earlier one whose deployed providers are still in use.
+addresses = { bsc = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], ethereum = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], robinhood = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"] }
 
 [[contract]]
 abi = ["PriceProviderFactory.json"]
