@@ -36,7 +36,7 @@ store = []
 # on their own, and stay on caret.
 alloy-consensus = "=2.6.1"
 # Typed RPC errors preserve the node's error payload and method-not-found code.
-alloy-json-rpc = "=2.6.1"
+alloy-json-rpc = "=2.7.0"
 # The subscription connector a source takes, so heads can come from any `PubSubConnect`.
 alloy-pubsub = "=2.6.1"
 alloy-provider = { version = "=2.6.1", default-features = false, features = ["reqwest", "reqwest-native-tls", "ws"] }
