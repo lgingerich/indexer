@@ -6,12 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use deltalake::logstore::object_store::GetOptions;
+use deltalake::logstore::object_store::path::Path as ObjectPath;
+use deltalake::logstore::object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as ObjectResult,
+};
 use deltalake::logstore::{ObjectStoreRef, store_for};
 use deltalake::{
     DeltaTable, DeltaTableBuilder, DeltaTableError, ObjectStoreError, ensure_table_uri,
 };
-use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -173,6 +178,7 @@ impl Storage {
         let mut root = ensure_table_uri(uri).map_err(open())?;
         root.set_path("/");
         let root = store_for(&root, options.clone()).map_err(open())?;
+        let root: ObjectStoreRef = Arc::new(RetryReadConflict::new(root));
         Ok(Self { root, options })
     }
 
@@ -501,4 +507,591 @@ fn require(def: &TableDef, columns: &[&str]) -> Result<(), TableError> {
         def.require(column)?;
     }
     Ok(())
+}
+
+/// How many times a read or list operation is retried after a transient `409 Conflict`.
+const MAX_READ_CONFLICT_RETRIES: usize = 5;
+
+/// Starting backoff before the first retry of a read/list `409 Conflict` (doubles each
+/// attempt: 200 ms, 400 ms, 800 ms, 1.6 s, 3.2 s).
+const INITIAL_READ_CONFLICT_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Wraps an [`ObjectStore`] to retry transient HTTP `409 Conflict` responses on read and
+/// list operations.
+///
+/// Cloudflare R2 occasionally answers `GET` and `LIST` requests with a transient
+/// `409 Conflict: error code: 1001`. `object_store` does not retry `409` and maps it to
+/// [`ObjectStoreError::AlreadyExists`] on `GET`/`HEAD` (and `Generic` carrying
+/// `"409 Conflict"` on `LIST`). Neither is a genuine conflict on a read, so this wrapper
+/// retries them with exponential backoff while passing writes straight through
+/// (conditional puts rely on `AlreadyExists`).
+#[derive(Debug)]
+struct RetryReadConflict {
+    inner: ObjectStoreRef,
+    max_retries: usize,
+    initial_backoff: Duration,
+}
+
+impl RetryReadConflict {
+    fn new(inner: ObjectStoreRef) -> Self {
+        Self {
+            inner,
+            max_retries: MAX_READ_CONFLICT_RETRIES,
+            initial_backoff: INITIAL_READ_CONFLICT_BACKOFF,
+        }
+    }
+}
+
+impl std::fmt::Display for RetryReadConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RetryReadConflict({})", self.inner)
+    }
+}
+
+/// Whether `error` from a read or list call is a transient HTTP `409 Conflict`.
+fn is_read_conflict(error: &ObjectStoreError) -> bool {
+    match error {
+        ObjectStoreError::AlreadyExists { .. } => true,
+        ObjectStoreError::Generic { source, .. } => source.to_string().contains("409 Conflict"),
+        _ => false,
+    }
+}
+
+async fn retry_read<T, F, Fut>(
+    op: &'static str,
+    target: &str,
+    max_retries: usize,
+    initial_backoff: Duration,
+    mut call: F,
+) -> ObjectResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjectResult<T>>,
+{
+    let mut attempt = 0;
+    let mut backoff = initial_backoff;
+    loop {
+        match call().await {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < max_retries && is_read_conflict(&error) => {
+                attempt += 1;
+                warn!(
+                    op,
+                    target,
+                    attempt,
+                    max_retries,
+                    %error,
+                    "object store read returned 409 Conflict; retrying"
+                );
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
+                backoff = backoff.saturating_mul(2);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn retry_list_stream(
+    inner: ObjectStoreRef,
+    prefix: Option<ObjectPath>,
+    offset: Option<ObjectPath>,
+    max_retries: usize,
+    initial_backoff: Duration,
+) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+    struct State {
+        inner: ObjectStoreRef,
+        prefix: Option<ObjectPath>,
+        offset: Option<ObjectPath>,
+        stream: BoxStream<'static, ObjectResult<ObjectMeta>>,
+        attempt: usize,
+        backoff: Duration,
+        max_retries: usize,
+        initial_backoff: Duration,
+        done: bool,
+    }
+
+    let stream = match &offset {
+        Some(offset) => inner.list_with_offset(prefix.as_ref(), offset),
+        None => inner.list(prefix.as_ref()),
+    };
+    let state = State {
+        inner,
+        prefix,
+        offset,
+        stream,
+        attempt: 0,
+        backoff: initial_backoff,
+        max_retries,
+        initial_backoff,
+        done: false,
+    };
+
+    stream::unfold(state, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        loop {
+            match state.stream.next().await {
+                Some(Ok(meta)) => {
+                    state.offset = Some(meta.location.clone());
+                    state.attempt = 0;
+                    state.backoff = state.initial_backoff;
+                    return Some((Ok(meta), state));
+                }
+                Some(Err(error))
+                    if state.attempt < state.max_retries && is_read_conflict(&error) =>
+                {
+                    state.attempt += 1;
+                    warn!(
+                        op = "list",
+                        target = state.prefix.as_ref().map_or("", ObjectPath::as_ref),
+                        attempt = state.attempt,
+                        max_retries = state.max_retries,
+                        %error,
+                        "object store read returned 409 Conflict; retrying"
+                    );
+                    if !state.backoff.is_zero() {
+                        tokio::time::sleep(state.backoff).await;
+                    }
+                    state.backoff = state.backoff.saturating_mul(2);
+                    state.stream = match &state.offset {
+                        Some(after) => state.inner.list_with_offset(state.prefix.as_ref(), after),
+                        None => state.inner.list(state.prefix.as_ref()),
+                    };
+                }
+                Some(Err(error)) => {
+                    state.done = true;
+                    return Some((Err(error), state));
+                }
+                None => return None,
+            }
+        }
+    })
+    .boxed()
+}
+
+// `ObjectStore` is declared with `async_trait`, whose signatures are spelled out here
+// rather than taking the macro on as a dependency.
+impl ObjectStore for RetryReadConflict {
+    fn put_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<PutResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.put_opts(location, payload, opts)
+    }
+
+    fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<Box<dyn MultipartUpload>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.put_multipart_opts(location, opts)
+    }
+
+    fn get_opts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        location: &'life1 ObjectPath,
+        options: GetOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<GetResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let inner = Arc::clone(&self.inner);
+        let location = location.clone();
+        let max_retries = self.max_retries;
+        let initial_backoff = self.initial_backoff;
+        Box::pin(async move {
+            retry_read(
+                "get",
+                location.as_ref(),
+                max_retries,
+                initial_backoff,
+                || inner.get_opts(&location, options.clone()),
+            )
+            .await
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, ObjectResult<ObjectPath>>,
+    ) -> BoxStream<'static, ObjectResult<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+        retry_list_stream(
+            Arc::clone(&self.inner),
+            prefix.cloned(),
+            None,
+            self.max_retries,
+            self.initial_backoff,
+        )
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjectPath>,
+        offset: &ObjectPath,
+    ) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+        retry_list_stream(
+            Arc::clone(&self.inner),
+            prefix.cloned(),
+            Some(offset.clone()),
+            self.max_retries,
+            self.initial_backoff,
+        )
+    }
+
+    fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        prefix: Option<&'life1 ObjectPath>,
+    ) -> BoxFuture<'async_trait, ObjectResult<ListResult>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        let max_retries = self.max_retries;
+        let initial_backoff = self.initial_backoff;
+        Box::pin(async move {
+            let target = prefix.as_ref().map_or("", ObjectPath::as_ref);
+            retry_read(
+                "list_with_delimiter",
+                target,
+                max_retries,
+                initial_backoff,
+                || inner.list_with_delimiter(prefix.as_ref()),
+            )
+            .await
+        })
+    }
+
+    fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 ObjectPath,
+        to: &'life2 ObjectPath,
+        options: CopyOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.copy_opts(from, to, options)
+    }
+
+    fn rename_opts<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        from: &'life1 ObjectPath,
+        to: &'life2 ObjectPath,
+        options: RenameOptions,
+    ) -> BoxFuture<'async_trait, ObjectResult<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.rename_opts(from, to, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use deltalake::logstore::object_store::memory::InMemory;
+    use deltalake::logstore::object_store::{ObjectStoreExt as _, PutMode};
+
+    use super::*;
+
+    /// An in-memory store that injects a configurable number of `409 Conflict` errors on
+    /// reads and lists before delegating to [`InMemory`].
+    #[derive(Debug)]
+    struct FlakyConflictStore {
+        inner: InMemory,
+        get_failures: AtomicUsize,
+        list_failures: AtomicUsize,
+        /// When set, `list` yields this many items from the first page before returning a
+        /// `409 Conflict` error, simulating a mid-pagination failure.
+        list_fail_after: usize,
+        get_calls: AtomicUsize,
+        put_calls: AtomicUsize,
+    }
+
+    impl FlakyConflictStore {
+        fn new(get_failures: usize, list_failures: usize, list_fail_after: usize) -> Self {
+            Self {
+                inner: InMemory::new(),
+                get_failures: AtomicUsize::new(get_failures),
+                list_failures: AtomicUsize::new(list_failures),
+                list_fail_after,
+                get_calls: AtomicUsize::new(0),
+                put_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl std::fmt::Display for FlakyConflictStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FlakyConflictStore")
+        }
+    }
+
+    fn conflict_get(location: &ObjectPath) -> ObjectStoreError {
+        ObjectStoreError::AlreadyExists {
+            path: location.to_string(),
+            source: "Server returned non-2xx status code: 409 Conflict: error code: 1001".into(),
+        }
+    }
+
+    fn conflict_list() -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: "S3",
+            source: "Error performing list request: Server returned non-2xx status code: 409 Conflict: error code: 1001".into(),
+        }
+    }
+
+    fn decrement_if_nonzero(counter: &AtomicUsize) -> bool {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    impl ObjectStore for FlakyConflictStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> BoxFuture<'async_trait, ObjectResult<PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.put_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.put_opts(location, payload, opts)
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> BoxFuture<'async_trait, ObjectResult<Box<dyn MultipartUpload>>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 ObjectPath,
+            options: GetOptions,
+        ) -> BoxFuture<'async_trait, ObjectResult<GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.get_calls.fetch_add(1, Ordering::AcqRel);
+            if decrement_if_nonzero(&self.get_failures) {
+                let err = conflict_get(location);
+                return Box::pin(async move { Err(err) });
+            }
+            self.inner.get_opts(location, options)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjectResult<ObjectPath>>,
+        ) -> BoxStream<'static, ObjectResult<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+            let base = self.inner.list(prefix);
+            if decrement_if_nonzero(&self.list_failures) {
+                let fail_after = self.list_fail_after;
+                return base
+                    .take(fail_after)
+                    .chain(stream::once(async { Err(conflict_list()) }))
+                    .boxed();
+            }
+            base
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, ObjectResult<ObjectMeta>> {
+            let base = self.inner.list_with_offset(prefix, offset);
+            if decrement_if_nonzero(&self.list_failures) {
+                let fail_after = self.list_fail_after;
+                return base
+                    .take(fail_after)
+                    .chain(stream::once(async { Err(conflict_list()) }))
+                    .boxed();
+            }
+            base
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 ObjectPath>,
+        ) -> BoxFuture<'async_trait, ObjectResult<ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            if decrement_if_nonzero(&self.list_failures) {
+                return Box::pin(async { Err(conflict_list()) });
+            }
+            self.inner.list_with_delimiter(prefix)
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 ObjectPath,
+            to: &'life2 ObjectPath,
+            options: CopyOptions,
+        ) -> BoxFuture<'async_trait, ObjectResult<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    fn wrap(inner: Arc<FlakyConflictStore>, max_retries: usize) -> RetryReadConflict {
+        RetryReadConflict {
+            inner,
+            max_retries,
+            initial_backoff: Duration::ZERO,
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_get_and_head_on_409_conflict_until_success() {
+        let flaky = Arc::new(FlakyConflictStore::new(2, 0, 0));
+        let path = ObjectPath::from("bsc/logs/part.parquet");
+        flaky
+            .put(&path, PutPayload::from_static(b"payload"))
+            .await
+            .expect("seed");
+        let store = wrap(Arc::clone(&flaky), 3);
+
+        let bytes = store
+            .get(&path)
+            .await
+            .expect("retried get")
+            .bytes()
+            .await
+            .expect("bytes");
+        assert_eq!(bytes.as_ref(), b"payload");
+        assert_eq!(flaky.get_calls.load(Ordering::Acquire), 3);
+
+        flaky.get_failures.store(1, Ordering::Release);
+        let meta = store.head(&path).await.expect("retried head");
+        assert_eq!(meta.size, 7);
+    }
+
+    #[tokio::test]
+    async fn stops_retrying_get_after_max_retries_and_never_retries_not_found() {
+        let flaky = Arc::new(FlakyConflictStore::new(5, 0, 0));
+        let path = ObjectPath::from("missing");
+        let store = wrap(Arc::clone(&flaky), 2);
+
+        let exhausted = store.get(&path).await.expect_err("exhausts retries");
+        assert!(matches!(exhausted, ObjectStoreError::AlreadyExists { .. }));
+        assert_eq!(flaky.get_calls.load(Ordering::Acquire), 3);
+
+        flaky.get_failures.store(0, Ordering::Release);
+        flaky.get_calls.store(0, Ordering::Release);
+        let not_found = store.get(&path).await.expect_err("not found");
+        assert!(matches!(not_found, ObjectStoreError::NotFound { .. }));
+        assert_eq!(flaky.get_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_list_streams_without_duplicates_and_list_with_delimiter() {
+        let flaky = Arc::new(FlakyConflictStore::new(0, 2, 1));
+        for key in ["p/a", "p/b", "p/c"] {
+            flaky
+                .put(&ObjectPath::from(key), PutPayload::from_static(b"x"))
+                .await
+                .expect("seed");
+        }
+        let store = wrap(Arc::clone(&flaky), 3);
+        let prefix = ObjectPath::from("p");
+
+        let keys: Vec<String> = store
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .expect("list recovers mid-stream");
+        assert_eq!(keys, vec!["p/a", "p/b", "p/c"]);
+
+        flaky.list_failures.store(1, Ordering::Release);
+        let listed = store
+            .list_with_delimiter(Some(&prefix))
+            .await
+            .expect("list_with_delimiter retries");
+        assert_eq!(listed.objects.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn never_retries_conditional_put_already_exists() {
+        let flaky = Arc::new(FlakyConflictStore::new(0, 0, 0));
+        let path = ObjectPath::from("log/0000.json");
+        flaky
+            .put(&path, PutPayload::from_static(b"v0"))
+            .await
+            .expect("seed");
+        flaky.put_calls.store(0, Ordering::Release);
+        let store = wrap(Arc::clone(&flaky), 3);
+
+        let err = store
+            .put_opts(
+                &path,
+                PutPayload::from_static(b"v0-dup"),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .expect_err("conditional put must fail immediately");
+        assert!(matches!(err, ObjectStoreError::AlreadyExists { .. }));
+        assert_eq!(flaky.put_calls.load(Ordering::Acquire), 1);
+    }
 }
