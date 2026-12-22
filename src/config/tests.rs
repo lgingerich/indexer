@@ -64,6 +64,7 @@ fn every_settings_file_in_the_repository_assembles() {
         .filter_map(|path| path.file_name()?.to_str())
         .collect();
     for shipped in [
+        "indexer.base.toml",
         "indexer.bsc.toml",
         "indexer.ethereum.toml",
         "indexer.robinhood.toml",

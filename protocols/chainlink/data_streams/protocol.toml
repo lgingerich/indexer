@@ -17,7 +17,7 @@ protocol = "chainlink_data_streams"
 [[contract]]
 abi = ["VerifierProxy.json"]
 table = "proxy"
-addresses = { bsc = ["0xF276a4BC8Da323EA3E8c3c195a4E2E7615a898d1"], ethereum = ["0x5A1634A86e9b7BfEf33F0f3f3EA3b1aBBc4CC85F"], robinhood = ["0xcE73c8ad08CBDEaCa6078BF0627C8fe0a9a536E7"] }
+addresses = { base = ["0xDE1A28D87Afd0f546505B28AB50410A5c3a7387a"], bsc = ["0xF276a4BC8Da323EA3E8c3c195a4E2E7615a898d1"], ethereum = ["0x5A1634A86e9b7BfEf33F0f3f3EA3b1aBBc4CC85F"], robinhood = ["0xcE73c8ad08CBDEaCa6078BF0627C8fe0a9a536E7"] }
 
 [[contract]]
 abi = ["Verifier.json"]
@@ -25,4 +25,4 @@ created_by = [
     { contract = "VerifierProxy", event = "VerifierInitialized", param = "verifierAddress" },
     { contract = "VerifierProxy", event = "VerifierSet", param = "verifierAddress" },
 ]
-addresses = { bsc = ["0x2e6621e5e3F916d5e512124dD79e06b55E258054"], ethereum = ["0xfBFff08fE4169853F7B1b5Ac67eC10dc8806801d"], robinhood = ["0xb86d1B8a3Bb1c5d7809F5E9EB009311D51d933c6"] }
+addresses = { base = ["0x0324526349f86414b44f94f089936b2fe36daa39"], bsc = ["0x2e6621e5e3F916d5e512124dD79e06b55E258054"], ethereum = ["0xfBFff08fE4169853F7B1b5Ac67eC10dc8806801d"], robinhood = ["0xb86d1B8a3Bb1c5d7809F5E9EB009311D51d933c6"] }

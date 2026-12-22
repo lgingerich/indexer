@@ -1,7 +1,7 @@
 # Metric OMM v1. See `src/decode/catalog.rs` for the manifest format.
 #
 # Addresses are listed for every contract whose ABI declares events, on every chain Metric
-# runs on: Ethereum, BNB Smart Chain, and Robinhood Chain, at the same addresses on each.
+# runs on: Base, BNB Smart Chain, Ethereum, and Robinhood Chain, at the same addresses on each.
 # Pools are not listed: they come from the factory's `PoolCreated`, so every pool decodes
 # from its creating block. Contracts without events have no address.
 protocol = "metric_v1"
@@ -9,7 +9,7 @@ protocol = "metric_v1"
 [[contract]]
 abi = ["MetricOmmPoolFactory.json"]
 table = "factory"
-addresses = { bsc = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"], ethereum = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"], robinhood = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"] }
+addresses = { base = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"], bsc = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"], ethereum = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"], robinhood = ["0x2a53833cc95548cf52c7b159110e22D3a9018f32"] }
 
 [[contract]]
 abi = ["MetricOmmPool.json"]
@@ -24,7 +24,7 @@ abi = ["MetricOmmPoolLiquidityAdder.json"]
 [[contract]]
 abi = ["MetricOmmSimpleRouter.json"]
 # The router Metric documents, then an earlier one, still deployed.
-addresses = { bsc = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"], ethereum = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"], robinhood = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"] }
+addresses = { base = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"], bsc = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"], ethereum = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"], robinhood = ["0x02201E6f13c41506c7Bb635d7543F98826229aB7", "0x3c6c4fC94f1493b9d76C5e4C4CdEdB444D3CC0A2"] }
 
 [[contract]]
 abi = ["MetricOmmSwapQuoter.json"]
@@ -38,17 +38,18 @@ abi = ["OracleProvider.json", "ChainlinkOracle.json"]
 # every event but the Chainlink verifier's two. Each emits `FeedUpdated` when it stores a
 # newer price, and the price travels only in the update's calldata, so
 # `metric_v1_oracle_prices` reads it from there (`src/decode/derive/metric`).
-addresses = { bsc = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"], ethereum = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"], robinhood = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"] }
+addresses = { base = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"], bsc = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"], ethereum = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"], robinhood = ["0x30a88bf894D1b806125a23ebf23D715496fD7102", "0x810A649974f21bB6D3b2E781597EdBDAabe82228"] }
 
 [[contract]]
 abi = ["MultiplierOracle.json"]
-# Prices tokenized stocks (Robinhood stock tokens on Robinhood Chain, Binance bStocks on
-# BNB Smart Chain): a Pyth feed (its `UNDERLYING`, `PythOracle` above) times the token's
-# multiplier, the shares one token redeems for. It stores no prices; each `FeedCreated`
-# binds a feed to its underlying feed and token, and stock tokens come from there. Two on
-# Robinhood Chain, the second unused since its integrator whitelisting lapsed; the first
-# on BNB Smart Chain too. Not on Ethereum.
-addresses = { bsc = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166"], robinhood = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166", "0x448d67117763B8ED3aa2af2b864fAeE83E88efB5"] }
+# Prices tokenized stocks (B20 assets on Base, Robinhood stock tokens on Robinhood Chain,
+# Binance bStocks on BNB Smart Chain): a Pyth feed (its `UNDERLYING`, `PythOracle` above)
+# times the token's multiplier, the shares one token redeems for. It stores no prices; each
+# `FeedCreated` binds a feed to its underlying feed and token, and stock tokens come from
+# there. Both deployments are present on Base and Robinhood Chain (the second unused on
+# Robinhood since its integrator whitelisting lapsed); the first on BNB Smart Chain too.
+# Not on Ethereum.
+addresses = { base = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166", "0x448d67117763B8ED3aa2af2b864fAeE83E88efB5"], bsc = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166"], robinhood = ["0x6c38232B0597ef335bCdC86029cDc9e23A17F166", "0x448d67117763B8ED3aa2af2b864fAeE83E88efB5"] }
 
 [[contract]]
 abi = ["RobinhoodStockToken.json"]
@@ -56,9 +57,9 @@ table = "stock_token"
 # A tokenized stock's ERC-8056 / BEP-677 multiplier and issuer pause, which
 # `MultiplierOracle` reads with each price: a change is scheduled, taking effect at
 # `effectiveAtTimestamp`. Only those three events: the ABI is cut from the beacon
-# implementation verified on Robinhood Chain, leaving out every transfer (bStocks emit the
-# same `UIMultiplierUpdated` event). A passthrough feed's token is zero, which discovers
-# nothing.
+# implementation verified on Robinhood Chain, leaving out every transfer (bStocks and Base
+# B20 assets emit the same `UIMultiplierUpdated` event). A passthrough feed's token is zero,
+# which discovers nothing.
 created_by = [{ contract = "MultiplierOracle", event = "FeedCreated", param = "token" }]
 
 [[contract]]
@@ -68,7 +69,7 @@ abi = ["CompressedOracle.json"]
 # Each push emits `FeedUpdated` per feed it wrote and carries the prices only in its
 # calldata, so `metric_v1_compressed_oracle_prices` reads them from there
 # (`src/decode/derive/metric`).
-addresses = { bsc = ["0xE844701934D9C6085B292e428F41b911cC0b3872"], ethereum = ["0xE844701934D9C6085B292e428F41b911cC0b3872"], robinhood = ["0xE844701934D9C6085B292e428F41b911cC0b3872"] }
+addresses = { base = ["0xE844701934D9C6085B292e428F41b911cC0b3872"], bsc = ["0xE844701934D9C6085B292e428F41b911cC0b3872"], ethereum = ["0xE844701934D9C6085B292e428F41b911cC0b3872"], robinhood = ["0xE844701934D9C6085B292e428F41b911cC0b3872"] }
 
 [[contract]]
 abi = ["AnchoredProviderFactory.json"]
@@ -77,32 +78,32 @@ table = "anchored_factory"
 # names its oracle, its base feed and, for a synthetic pair, its quote feed. A provider's
 # reference price is its oracle's mid, or the base mid over the quote mid. Current factory
 # first, then the earlier one whose deployed providers are still in use.
-addresses = { bsc = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], ethereum = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], robinhood = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"] }
+addresses = { base = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], bsc = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], ethereum = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"], robinhood = ["0x68c719EfA61e067330cCBBA648BD1310E79e4399", "0xb0eAE19259500Ac4Ca59b9a5cb8cDB2Da8076F0A"] }
 
 [[contract]]
 abi = ["PriceProviderFactory.json"]
 table = "provider_factory"
 # Deploys the "regular" price providers, each on one feed of an oracle, the compressed
 # oracle so far.
-addresses = { bsc = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"], ethereum = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"], robinhood = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"] }
+addresses = { base = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"], bsc = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"], ethereum = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"], robinhood = ["0x050502eE4Da0eE2a9D44eE6046310F9f1532aCF2"] }
 
 [[contract]]
 abi = ["PriceProvider.json"]
 
 [[contract]]
 abi = ["DepositAllowlistExtension.json"]
-addresses = { bsc = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"], ethereum = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"], robinhood = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"] }
+addresses = { base = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"], bsc = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"], ethereum = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"], robinhood = ["0x65FBa4Ee8f50772aB384f19e5520DdA420B1B47D"] }
 
 [[contract]]
 abi = ["SwapAllowlistExtension.json"]
-addresses = { bsc = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"], ethereum = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"], robinhood = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"] }   # retired
+addresses = { base = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"], bsc = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"], ethereum = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"], robinhood = ["0x4Ca8d78873f0a66445CC05f9A1E705f1a58A6582"] }   # retired
 
 [[contract]]
 abi = ["OracleValueStopLossExtension.json"]
 table = "stop_loss"
-addresses = { bsc = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"], ethereum = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"], robinhood = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"] }
+addresses = { base = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"], bsc = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"], ethereum = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"], robinhood = ["0xE4038fA09f0bB9963068afaF97BE0c045155090D"] }
 
 [[contract]]
 abi = ["PriceVelocityGuardExtension.json"]
 table = "velocity_guard"
-addresses = { bsc = ["0xEbc53e61078976118E384f110c262A263decB84B"], ethereum = ["0xEbc53e61078976118E384f110c262A263decB84B"], robinhood = ["0xEbc53e61078976118E384f110c262A263decB84B"] }
+addresses = { base = ["0xEbc53e61078976118E384f110c262A263decB84B"], bsc = ["0xEbc53e61078976118E384f110c262A263decB84B"], ethereum = ["0xEbc53e61078976118E384f110c262A263decB84B"], robinhood = ["0xEbc53e61078976118E384f110c262A263decB84B"] }

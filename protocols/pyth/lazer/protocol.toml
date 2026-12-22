@@ -12,4 +12,4 @@ protocol = "pyth_lazer"
 [[contract]]
 abi = ["PythLazer.json"]
 table = "verifier"
-addresses = { bsc = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"], ethereum = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"], robinhood = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"] }
+addresses = { base = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"], bsc = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"], ethereum = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"], robinhood = ["0xACeA761c27A909d4D3895128EBe6370FDE2dF481"] }
