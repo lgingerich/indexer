@@ -51,6 +51,13 @@ pub trait Dialect {
         None
     }
 
+    /// Whether `table` is created as a declaratively range-partitioned table on
+    /// `block_timestamp`, with `(chain, dedupe_key, block_timestamp)` as its primary key.
+    #[must_use]
+    fn create_partitioned(_table: &TableDef) -> bool {
+        false
+    }
+
     /// Storage settings `table` needs beyond its columns, set on every start after it is
     /// created (so a table that already exists gets them too); `None` when it needs none.
     #[must_use]
@@ -103,7 +110,15 @@ pub(crate) fn create_table<D: Dialect>(table: &TableDef) -> String {
             D::type_name(column.kind)
         );
     }
-    let _ = write!(sql, "PRIMARY KEY ({}))", list(PRIMARY_KEY));
+    if D::create_partitioned(table) {
+        let _ = write!(
+            sql,
+            "PRIMARY KEY ({})) PARTITION BY RANGE (\"block_timestamp\")",
+            list(PARTITIONED_KEY.iter().copied())
+        );
+    } else {
+        let _ = write!(sql, "PRIMARY KEY ({}))", list(PRIMARY_KEY));
+    }
     sql
 }
 

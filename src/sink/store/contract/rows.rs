@@ -309,6 +309,16 @@ pub(crate) async fn a_store_writes_only_the_tables_routed_to_it<H: Harness>() {
     )
     .await
     .into_iter()
+    .filter(|name| {
+        !expected.iter().any(|parent| {
+            *name == format!("{parent}_default")
+                || name
+                    .strip_prefix(&format!("{parent}_p"))
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+        })
+    })
     .collect();
     assert_eq!(created, expected, "only the routed and bookkeeping tables");
     assert_eq!(row_count(&mut harness, "uniswap_v3_pool_swap").await, 1);

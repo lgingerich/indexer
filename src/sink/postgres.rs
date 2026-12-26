@@ -398,6 +398,10 @@ impl Dialect for Postgres {
         Some(format!("VACUUM {}", tables.join(", ")))
     }
 
+    fn create_partitioned(table: &TableDef) -> bool {
+        daily_partition_retention(&table.name).is_some()
+    }
+
     /// `accepted_blocks` is a rolling window: every block inserts a row and a prune deletes
     /// the oldest (`UndoWindow::prune_every`), so a table of a few thousand rows sees
     /// millions of changes. By Postgres's
@@ -405,16 +409,92 @@ impl Dialect for Postgres {
     /// and an analyze more often still, on a fast chain. Vacuum after 20k dead or new rows,
     /// a few megabytes left to reuse, and re-analyze after 100k changes: its lookups go by
     /// key, and the planner reads the index's own end for heights past the statistics.
+    ///
+    /// High-churn tables in `DAILY_PARTITIONED_TABLES` are registered with `pg_partman`
+    /// when the `partman` schema is installed (and not already registered), or given a
+    /// `_default` partition when `partman` is absent so inserts work on plain `PostgreSQL`.
     fn tune_table(table: &TableDef) -> Option<String> {
-        (table.name == Table::AcceptedBlock.name()).then(|| {
-            format!(
+        if table.name == Table::AcceptedBlock.name() {
+            return Some(format!(
                 "ALTER TABLE {} SET (autovacuum_vacuum_threshold = 20000, \
                  autovacuum_vacuum_insert_threshold = 20000, \
                  autovacuum_analyze_threshold = 100000)",
                 ident(&table.name)
-            )
-        })
+            ));
+        }
+        let retention = daily_partition_retention(&table.name)?;
+        Some(register_daily_partitioned(&table.name, retention))
     }
+}
+
+/// High-churn tables created as daily `block_timestamp` range-partitioned tables
+/// (`PRIMARY KEY (chain, dedupe_key, block_timestamp)`) and registered with `pg_partman`
+/// when its `partman` schema is installed, paired with their retention interval.
+const DAILY_PARTITIONED_TABLES: [(&str, &str); 4] = [
+    ("metric_v1_oracle_prices", "4 days"),
+    ("metric_v1_compressed_oracle_prices", "3 days"),
+    ("uniswap_v3_pool_swap", "2 days"),
+    ("uniswap_v4_pool_manager_swap", "2 days"),
+];
+
+/// Retention interval for `table` if it is one of [`DAILY_PARTITIONED_TABLES`].
+fn daily_partition_retention(table: &str) -> Option<&'static str> {
+    DAILY_PARTITIONED_TABLES
+        .iter()
+        .find_map(|&(name, retention)| (name == table).then_some(retention))
+}
+
+/// Idempotent `DO` block that registers a newly created daily-partitioned `table` with
+/// `pg_partman` (using `retention`, `premake = 3`, `retention_keep_table = false`, and
+/// `infinite_time_partitions = true`) when the `partman` schema is present, or creates a
+/// `_default` partition when `partman` is absent (or inaccessible on a fresh table) so
+/// writes succeed without manual partition setup. Existing unpartitioned tables
+/// (`relkind <> 'p'`) and tables already in `partman.part_config` are left untouched.
+fn register_daily_partitioned(table: &str, retention: &str) -> String {
+    format!(
+        "DO $$\n\
+         DECLARE\n\
+             v_schema TEXT := current_schema();\n\
+             v_parent TEXT := format('%I.%I', v_schema, '{table}');\n\
+             v_oid OID := to_regclass(v_parent);\n\
+         BEGIN\n\
+             IF v_oid IS NULL OR (SELECT relkind FROM pg_catalog.pg_class WHERE oid = v_oid) <> 'p' THEN\n\
+                 RETURN;\n\
+             END IF;\n\
+             IF to_regnamespace('partman') IS NOT NULL THEN\n\
+                 BEGIN\n\
+                     IF NOT EXISTS (\n\
+                         SELECT 1 FROM partman.part_config WHERE parent_table = v_parent\n\
+                     ) THEN\n\
+                         PERFORM partman.create_parent(\n\
+                             p_parent_table := v_parent,\n\
+                             p_control := 'block_timestamp',\n\
+                             p_interval := '1 day',\n\
+                             p_premake := 3\n\
+                         );\n\
+                         UPDATE partman.part_config\n\
+                         SET retention = '{retention}',\n\
+                             retention_keep_table = false,\n\
+                             infinite_time_partitions = true\n\
+                         WHERE parent_table = v_parent;\n\
+                     END IF;\n\
+                     RETURN;\n\
+                 EXCEPTION WHEN insufficient_privilege THEN\n\
+                     RAISE WARNING 'pg_partman registration skipped for %: insufficient privilege', v_parent;\n\
+                 END;\n\
+             END IF;\n\
+             IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = v_oid) THEN\n\
+                 EXECUTE format(\n\
+                     'CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.%I DEFAULT',\n\
+                     v_schema,\n\
+                     '{table}_default',\n\
+                     v_schema,\n\
+                     '{table}'\n\
+                 );\n\
+             END IF;\n\
+         END\n\
+         $$"
+    )
 }
 
 /// The wire type a column of `kind` is copied as.

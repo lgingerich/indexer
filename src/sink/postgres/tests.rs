@@ -228,8 +228,14 @@ fn every_table_is_keyed_and_indexed_by_block_when_reorgs_delete_from_it() {
     for table in schema.tables() {
         let label = &table.name;
         let ddl = sql::create_table::<Postgres>(table);
+        let expected_tail = if Postgres::create_partitioned(table) {
+            ", PRIMARY KEY (\"chain\", \"dedupe_key\", \"block_timestamp\")) \
+             PARTITION BY RANGE (\"block_timestamp\")"
+        } else {
+            ", PRIMARY KEY (\"chain\", \"dedupe_key\"))"
+        };
         assert!(
-            ddl.ends_with(", PRIMARY KEY (\"chain\", \"dedupe_key\"))"),
+            ddl.ends_with(expected_tail),
             "{label} upserts on its identity and can publish a delete: {ddl}"
         );
         let retracted = table.id != Table::Reorg.into();
@@ -314,6 +320,54 @@ fn the_metric_tables_are_indexed_for_the_apps_reads() {
             .collect();
         assert_eq!(added, expected, "{table}: {indexes:?}");
     }
+}
+
+/// The four high-churn tables are created as daily `block_timestamp` range-partitioned
+/// tables and registered with `pg_partman` using their standard retentions.
+#[test]
+fn high_churn_tables_are_created_partitioned_and_registered_with_partman() {
+    let schema = crate::sink::fixtures::schema();
+    let mut seen = 0;
+    for (name, retention) in DAILY_PARTITIONED_TABLES {
+        let def = schema
+            .tables()
+            .iter()
+            .find(|table| table.name == name)
+            .unwrap_or_else(|| panic!("the shipped catalog declares {name}"));
+        seen += 1;
+        assert!(Postgres::create_partitioned(def), "{name}");
+        let ddl = sql::create_table::<Postgres>(def);
+        assert!(
+            ddl.ends_with(
+                ", PRIMARY KEY (\"chain\", \"dedupe_key\", \"block_timestamp\")) \
+                 PARTITION BY RANGE (\"block_timestamp\")"
+            ),
+            "{name}: {ddl}"
+        );
+        let tune = Postgres::tune_table(def).unwrap_or_else(|| panic!("{name} has tune_table"));
+        for expected in [
+            format!("v_parent TEXT := format('%I.%I', v_schema, '{name}');"),
+            "p_control := 'block_timestamp'".to_owned(),
+            "p_interval := '1 day'".to_owned(),
+            "p_premake := 3".to_owned(),
+            format!("SET retention = '{retention}'"),
+            "retention_keep_table = false".to_owned(),
+            "infinite_time_partitions = true".to_owned(),
+            "EXCEPTION WHEN insufficient_privilege".to_owned(),
+            format!("'{name}_default'"),
+        ] {
+            assert!(
+                tune.contains(&expected),
+                "{name}: missing {expected} in {tune}"
+            );
+        }
+    }
+    assert_eq!(seen, 4);
+    let swaps = schema
+        .derived_table("metric_v1_swaps")
+        .expect("metric_v1_swaps");
+    assert!(!Postgres::create_partitioned(swaps));
+    assert!(Postgres::tune_table(swaps).is_none());
 }
 
 #[test]
